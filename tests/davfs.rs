@@ -604,3 +604,63 @@ async fn an_abandoned_delete_is_still_reported() {
     wait_until(|| e.changes.all().len() >= FILES).await;
     assert_eq!(e.changes.all().len(), FILES, "every deletion is reported");
 }
+
+const SABRE: &str = "application/x-sabredav-partialupdate";
+
+#[tokio::test]
+async fn patch_append_adds_to_the_end_and_keeps_the_original_bytes() {
+    let e = env(None);
+    put(&e, "/log.txt", b"abc").await;
+    e.changes.changes.lock().unwrap().clear();
+    let (status, _, _) = send(
+        &e,
+        "PATCH",
+        "/log.txt",
+        b"def",
+        &[("content-type", SABRE), ("x-update-range", "append")],
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        std::fs::read(e.dir.path().join("log.txt")).unwrap(),
+        b"abcdef"
+    );
+    assert_eq!(e.changes.all(), vec![Change::new(Op::Put, "log.txt")]);
+    assert_eq!(tmp_entries(&e), 0);
+}
+
+#[tokio::test]
+async fn patch_append_counts_the_whole_file_against_the_size_limit() {
+    let e = env(Some(5));
+    put(&e, "/log.txt", b"abc").await;
+    let (status, _, _) = send(
+        &e,
+        "PATCH",
+        "/log.txt",
+        b"def",
+        &[("content-type", SABRE), ("x-update-range", "append")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(std::fs::read(e.dir.path().join("log.txt")).unwrap(), b"abc");
+    assert_eq!(tmp_entries(&e), 0);
+}
+
+#[tokio::test]
+async fn patch_with_a_byte_range_still_overwrites_in_place() {
+    let e = env(None);
+    put(&e, "/a.txt", b"abcdef").await;
+    let (status, _, _) = send(
+        &e,
+        "PATCH",
+        "/a.txt",
+        b"XY",
+        &[("content-type", SABRE), ("x-update-range", "bytes=2-3")],
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        std::fs::read(e.dir.path().join("a.txt")).unwrap(),
+        b"abXYef"
+    );
+}
