@@ -188,3 +188,39 @@ async fn move_stages_both_paths() {
     wait_until(|| commit_count(&f.repo) == 2).await;
     assert_eq!(head_paths(&f.repo), vec!["new.md"]);
 }
+
+/// The committer's own look at `.git` can pass just before a person starts a rebase. The
+/// repository checks again under its lock; that must defer the commit, not count as a
+/// commit failure.
+#[tokio::test(start_paused = true)]
+async fn a_rebase_caught_by_the_check_under_the_repo_lock_defers_without_an_alert() {
+    let f = fixture(CommitMode::PerRequest);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let repo = f.repo.clone();
+        std::thread::spawn(move || {
+            repo.with_repository(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        })
+    };
+    held_rx.recv().unwrap();
+    put(&f, "a.md");
+    // the committer has looked and is now waiting for the repo mutex
+    settle().await;
+    let rebase = f.dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    wait_until(|| f.status.snapshot().foreign_git_state).await;
+    assert_eq!(commit_count(&f.repo), 0);
+    assert!(f.sink.kinds().is_empty(), "{:?}", f.sink.kinds());
+    assert!(!f.status.snapshot().commit_failing);
+
+    std::fs::remove_dir(&rebase).unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    wait_until(|| commit_count(&f.repo) == 1).await;
+    assert!(f.sink.kinds().is_empty(), "{:?}", f.sink.kinds());
+}
