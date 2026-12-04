@@ -91,9 +91,11 @@ pub trait Notifier: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 }
 
-/// A problem that comes back within this long of its recovery is held back instead of being
-/// reported again straight away, so a condition that flaps around a threshold sends at most
-/// one alert and one recovery per hour instead of an email every few seconds.
+/// A problem that comes back within this long of the last alert for it (sent before its
+/// recovery) is held back instead of being reported again straight away, so a condition that
+/// flaps around a threshold sends at most one alert and one recovery per hour instead of an
+/// email every few seconds. Callers raise an alert on every check while a problem lasts, so
+/// one that is held back goes out once the guard has passed.
 pub const FLAP_GUARD: Duration = Duration::from_secs(3600);
 
 struct KeyState {
@@ -400,6 +402,55 @@ mod tests {
             2,
             "one alert and one recovery, not forty emails"
         );
+    }
+
+    /// The case that went unreported: a problem, its recovery, and the problem again soon
+    /// after. Raised again on every check (as the callers do), it is held back only until
+    /// the guard has passed, then sent, and its later recovery is sent too.
+    #[tokio::test(start_paused = true)]
+    async fn a_problem_that_returns_soon_after_its_recovery_is_reported_once_the_guard_passes() {
+        let mock = Mock::new("m", Behaviour::Ok);
+        let d = Dispatcher::spawn(vec![mock.clone()], Duration::from_secs(24 * 3600));
+        d.alert(event(EventKind::DiskLow));
+        d.alert(event(EventKind::Recovered(Box::new(EventKind::DiskLow))));
+        // back 15 minutes later, and still there at every 30 s check after that
+        tokio::time::advance(Duration::from_secs(15 * 60)).await;
+        let mut waited = Duration::ZERO;
+        while waited <= FLAP_GUARD {
+            d.alert(event(EventKind::DiskLow));
+            tokio::time::advance(Duration::from_secs(30)).await;
+            waited += Duration::from_secs(30);
+        }
+        d.drain().await;
+        assert_eq!(mock.count(), 3, "alert, recovery, and the alert again");
+        d.alert(event(EventKind::Recovered(Box::new(EventKind::DiskLow))));
+        d.drain().await;
+        assert_eq!(mock.count(), 4, "and its recovery");
+    }
+
+    /// Every kind gets a reminder once per period while the problem lasts, when the caller
+    /// raises it on every check.
+    #[tokio::test(start_paused = true)]
+    async fn a_lasting_problem_of_any_kind_gets_a_reminder_each_period() {
+        let period = Duration::from_secs(3600);
+        for kind in [
+            EventKind::DiskLow,
+            EventKind::CommitFailed,
+            EventKind::ForeignGitState,
+            EventKind::PushPaused,
+            EventKind::PushFailing,
+            EventKind::MaintenanceFailed,
+        ] {
+            let mock = Mock::new("m", Behaviour::Ok);
+            let d = Dispatcher::spawn(vec![mock.clone()], period);
+            // checked every 30 s for 2.5 periods
+            for _ in 0..(5 * 60) {
+                d.alert(event(kind.clone()));
+                tokio::time::advance(Duration::from_secs(30)).await;
+            }
+            d.drain().await;
+            assert_eq!(mock.count(), 3, "{kind:?}: the alert and two reminders");
+        }
     }
 
     #[tokio::test(start_paused = true)]

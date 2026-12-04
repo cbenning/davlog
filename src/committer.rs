@@ -35,6 +35,9 @@ enum Msg {
     /// The change and when it was recorded (not when the actor got to it).
     Change(Change, Instant),
     Flush(Waiter),
+    /// Commit everything in the working tree, not only the recorded paths. `String` says
+    /// what prompted it ("at startup", ...), for the commit message and the log.
+    CommitAll(String, Option<Waiter>),
     Shutdown(Waiter),
 }
 
@@ -66,6 +69,7 @@ impl Committer {
             last_at: None,
             blocked_until: None,
             failing: false,
+            commit_all: None,
             waiters: Vec::new(),
         };
         tokio::spawn(actor.run());
@@ -87,6 +91,31 @@ impl Committer {
     /// Commit everything recorded so far now, and wait for the result.
     pub async fn flush(&self) -> Result<(), CommitError> {
         self.request(Msg::Flush).await
+    }
+
+    /// Commit everything in the working tree that differs from HEAD, for example changes
+    /// left on disk by a crash, and wait for the first attempt. It goes through the same
+    /// retries, status and alerts as any other commit: if the attempt fails, or a person
+    /// has git state in `.git`, it is tried again until it succeeds.
+    pub async fn commit_all(&self, when: &str) -> Result<(), CommitError> {
+        let when = when.to_string();
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::CommitAll(when, Some(tx)))
+            .map_err(|_| CommitError("committer has stopped".into()))?;
+        rx.await
+            .map_err(|_| CommitError("committer has stopped".into()))?
+    }
+
+    /// Like `commit_all`, without waiting.
+    pub fn request_commit_all(&self, when: &str) {
+        if self
+            .tx
+            .send(Msg::CommitAll(when.to_string(), None))
+            .is_err()
+        {
+            error!("committer has stopped; the working tree was not committed");
+        }
     }
 
     /// Flush, then stop the actor.
@@ -123,6 +152,8 @@ struct Actor {
     blocked_until: Option<Instant>,
     next_tick: Instant,
     failing: bool,
+    /// A pending request to commit the whole working tree, and what prompted it.
+    commit_all: Option<String>,
     waiters: Vec<Waiter>,
 }
 
@@ -176,7 +207,7 @@ impl Actor {
     }
 
     fn final_result(&self) -> Result<(), CommitError> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.commit_all.is_none() {
             Ok(())
         } else {
             Err(CommitError(
@@ -196,6 +227,10 @@ impl Actor {
                 self.pending.push(change);
             }
             Msg::Flush(tx) => self.waiters.push(tx),
+            Msg::CommitAll(when, tx) => {
+                self.commit_all = Some(when);
+                self.waiters.extend(tx);
+            }
             Msg::Shutdown(tx) => *shutdown = Some(tx),
         }
     }
@@ -203,6 +238,8 @@ impl Actor {
     /// When the next non-forced commit is due. `None` means nothing to wait for.
     fn deadline(&self) -> Option<Instant> {
         let policy = match self.cfg.mode {
+            // not a forced commit: a failed one waits out the backoff like any other
+            _ if self.commit_all.is_some() => Some(Instant::now()),
             CommitMode::Interval => Some(self.next_tick),
             _ if self.pending.is_empty() => None,
             CommitMode::PerRequest => Some(Instant::now()),
@@ -225,7 +262,7 @@ impl Actor {
     }
 
     async fn commit_now(&mut self) {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.commit_all.is_none() {
             self.reply_waiters(Ok(()));
             return;
         }
@@ -237,15 +274,32 @@ impl Actor {
             return;
         }
 
-        let message = render_message(&self.cfg.message_template, &self.pending);
-        let paths: Vec<String> = self.paths.iter().cloned().collect();
         let repo = self.repo.clone();
         let (name, email) = (self.cfg.author_name.clone(), self.cfg.author_email.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
-            let sig = Signature::now(&name, &email)?;
-            repo.commit_paths(&paths, &message, &sig)
-        })
-        .await;
+        let outcome = if let Some(when) = &self.commit_all {
+            // The whole tree includes every recorded path, so this covers them too.
+            let message = self
+                .cfg
+                .message_template
+                .replace("{summary}", &format!("commit changes found {when}"));
+            tokio::task::spawn_blocking(move || {
+                let sig = Signature::now(&name, &email)?;
+                let oid = repo.commit_all(&message, &sig)?;
+                Ok(CommitOutcome {
+                    oid,
+                    ..CommitOutcome::default()
+                })
+            })
+            .await
+        } else {
+            let message = render_message(&self.cfg.message_template, &self.pending);
+            let paths: Vec<String> = self.paths.iter().cloned().collect();
+            tokio::task::spawn_blocking(move || {
+                let sig = Signature::now(&name, &email)?;
+                repo.commit_paths(&paths, &message, &sig)
+            })
+            .await
+        };
 
         let result = match outcome {
             Ok(Ok(outcome)) => Ok(outcome),
@@ -269,9 +323,13 @@ impl Actor {
         };
         if let Some(oid) = outcome.oid {
             let short = &oid.to_string()[..7];
-            info!(oid = %short, "committed {}", log_summary(&self.pending));
+            match self.commit_all.take() {
+                Some(when) => info!(oid = %short, "committed changes found {when}"),
+                None => info!(oid = %short, "committed {}", log_summary(&self.pending)),
+            }
             self.status.set_last_commit(SystemTime::now());
         }
+        self.commit_all = None;
         self.keep_only(&outcome);
         if !outcome.failed.is_empty() {
             // The rest was committed, but these paths were not, and nothing will retry them
@@ -331,18 +389,19 @@ impl Actor {
         error!(error = %message, "commit failed");
         self.blocked_until = Some(Instant::now() + RETRY_AFTER_FAILURE);
         self.status.set_commit_failing(true);
-        if !self.failing {
-            self.failing = true;
-            self.alerts.alert(Event::new(
-                EventKind::CommitFailed,
-                Severity::Error,
-                "commit failed",
-                format!(
-                    "Changes are on disk but not committed yet; the server retries every {} s.\n{message}",
-                    RETRY_AFTER_FAILURE.as_secs()
-                ),
-            ));
-        }
+        self.failing = true;
+        // Raised on every failed attempt, not only the first: the dispatcher's rate limit
+        // turns that into one alert and a reminder per period, and an alert held back
+        // because the problem came back soon after a recovery still goes out later.
+        self.alerts.alert(Event::new(
+            EventKind::CommitFailed,
+            Severity::Error,
+            "commit failed",
+            format!(
+                "Changes are on disk but not committed yet; the server retries every {} s.\n{message}",
+                RETRY_AFTER_FAILURE.as_secs()
+            ),
+        ));
         self.reply_waiters(Err(CommitError(message)));
     }
 }

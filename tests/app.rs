@@ -106,6 +106,55 @@ async fn startup_commits_a_dirty_tree_left_from_a_crash() {
     app.shutdown().await.unwrap();
 }
 
+/// `/healthz` shows when the last commit was made right after a restart, not only after
+/// the first commit this process makes.
+#[tokio::test]
+async fn last_commit_time_is_known_after_a_restart() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    let committed = repo
+        .head_commit_time()
+        .unwrap()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+    let health: serde_json::Value = client()
+        .get(url(&app, "/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["last_commit_unix"], committed, "{health}");
+    app.shutdown().await.unwrap();
+}
+
+/// A person's rebase that lasts gets reminders like every other problem, not one alert.
+#[tokio::test]
+async fn a_lasting_rebase_gets_reminders_and_one_recovery() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "[notify]\nrate_limit = \"1s\"\n", &n).await;
+    let rebase = dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    let count = |kind: &EventKind| n.kinds().iter().filter(|k| *k == kind).count();
+    wait_until(|| count(&EventKind::ForeignGitState) >= 2).await;
+    std::fs::remove_dir(&rebase).unwrap();
+    let recovered = EventKind::Recovered(Box::new(EventKind::ForeignGitState));
+    wait_until(|| count(&recovered) == 1).await;
+    app.shutdown().await.unwrap();
+    assert_eq!(count(&recovered), 1);
+}
+
 #[tokio::test]
 async fn startup_on_the_wrong_branch_with_push_configured_alerts_and_errors() {
     setup();
