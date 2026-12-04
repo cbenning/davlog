@@ -131,12 +131,8 @@ async fn correct_password_put_get_roundtrip_and_server_header() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
-    assert!(
-        r.headers()["server"]
-            .to_str()
-            .unwrap()
-            .starts_with("davlog/")
-    );
+    // the product name only: a version would tell a scanner which releases to try
+    assert_eq!(r.headers()["server"], davlog::brand::NAME);
     let r = req(&c, "GET", &s.url("/a.md")).send().await.unwrap();
     assert_eq!(r.text().await.unwrap(), "hello");
 }
@@ -273,6 +269,11 @@ async fn foreign_rebase_state_blocks_writes_with_503_but_reads_work() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{method}");
         assert!(r.headers().contains_key("retry-after"), "{method}");
+        assert_eq!(
+            r.headers()["content-type"],
+            "text/plain; charset=utf-8",
+            "{method}"
+        );
     }
     assert!(s.dir.path().join("a.md").exists());
     for (method, path, depth) in [
@@ -893,7 +894,20 @@ async fn stored_files_are_served_with_nosniff() {
 #[tokio::test]
 async fn active_content_types_get_a_sandbox_csp() {
     let s = start("").await;
-    for path in ["/page.html", "/page.xhtml", "/image.svg", "/data.xml"] {
+    for path in [
+        "/page.html",
+        "/page.xhtml",
+        "/image.svg",
+        "/data.xml",
+        // browsers render every *+xml type as a document that can run script
+        "/feed.atom",
+        "/feed.rss",
+        "/style.xslt",
+        // and anything else that is not on the short list of inert types
+        "/note.md",
+        "/data.json",
+        "/unknown.zzz",
+    ] {
         req(&client(), "PUT", &s.url(path))
             .body("<x/>")
             .send()
@@ -910,9 +924,16 @@ async fn active_content_types_get_a_sandbox_csp() {
 }
 
 #[tokio::test]
-async fn ordinary_content_gets_no_csp_so_pdfs_and_images_keep_working_in_a_browser() {
+async fn inert_content_gets_no_csp_so_pdfs_and_images_keep_working_in_a_browser() {
     let s = start("").await;
-    for path in ["/note.md", "/photo.png", "/paper.pdf", "/data.json"] {
+    for path in [
+        "/photo.png",
+        "/photo.jpg",
+        "/paper.pdf",
+        "/notes.txt",
+        "/song.mp3",
+        "/clip.mp4",
+    ] {
         req(&client(), "PUT", &s.url(path))
             .body("x")
             .send()
@@ -1092,4 +1113,97 @@ async fn healthz_now_also_shows_the_failure_flags() {
         .unwrap();
     assert_eq!(json["commit_failing"], false);
     assert_eq!(json["push_failing"], false);
+}
+
+// ---- HTTP layer details ----
+
+#[tokio::test]
+async fn a_raw_non_ascii_byte_after_a_percent_sign_gets_an_answer() {
+    let s = start("").await;
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let mut request = b"GET /%a".to_vec();
+    request.extend_from_slice("\u{e9}".as_bytes());
+    request.extend_from_slice(
+        format!(
+            " HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            basic()
+        )
+        .as_bytes(),
+    );
+    stream.write_all(&request).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.starts_with(b"HTTP/1.1 "),
+        "the connection ended without an answer: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[tokio::test]
+async fn error_bodies_say_they_are_plain_text() {
+    let s = start("[limits]\nmax_file_size = \"10\"\n").await;
+    let c = client();
+    let unauthenticated = c.get(s.url("/")).send().await.unwrap();
+    let too_large = req(&c, "PUT", &s.url("/big.bin"))
+        .body(vec![0u8; 11])
+        .send()
+        .await
+        .unwrap();
+    let bad_path = req(&c, "GET", &s.url("/%ff")).send().await.unwrap();
+    for (r, status) in [
+        (unauthenticated, StatusCode::UNAUTHORIZED),
+        (too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        (bad_path, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(r.status(), status);
+        assert_eq!(
+            r.headers()["content-type"],
+            "text/plain; charset=utf-8",
+            "{status}"
+        );
+    }
+    let full = start("[limits]\nmin_free_space = \"999TiB\"\n").await;
+    let r = req(&c, "PUT", &full.url("/a.md"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 507);
+    assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+}
+
+#[tokio::test]
+async fn a_rebase_that_starts_during_an_upload_gives_503_and_the_change_is_kept() {
+    let s = start("").await;
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let head = format!(
+        "PUT /late.md HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+        basic()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // by now the request is past the write gate and waiting for the rest of its body
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rebase = s.dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    stream.write_all(b"def").await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 503"), "{text}");
+    assert!(text.contains("retry-after:"), "{text}");
+
+    // the file was saved, and it is committed once the person is done
+    std::fs::remove_dir(&rebase).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while head_paths(&s.repo).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(head_paths(&s.repo), ["late.md"]);
 }

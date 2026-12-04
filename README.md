@@ -303,7 +303,7 @@ HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `D
 - **`.git` is hidden**, along with names that act as `.git` elsewhere (`.GIT`, `GIT~1`, `.git::$INDEX_ALLOCATION`). Symlinks are never followed.
 - **No destructive git operations.** Nothing rewrites history, force-pushes or prunes, so stolen credentials can delete current files but not what's committed.
 - **Limits** on file size, free disk, repository size (`507`), connections, slow headers and stalled uploads. `Depth: infinity` is refused. See `config.example.toml`.
-- **Stored files can't take over the origin.** Responses carry `nosniff`, and HTML, SVG and XML are served with `Content-Security-Policy: sandbox`.
+- **Stored files can't take over the origin.** Responses carry `nosniff`, and everything except PDFs, images other than SVG, audio, video and plain text is served with `Content-Security-Policy: sandbox`.
 - **Secrets stay out of logs** and the health endpoints.
 
 ### What to do yourself
