@@ -20,6 +20,9 @@ services:
   davlog:
     image: ghcr.io/cbenning/davlog:${DAVLOG_VERSION:-latest}
     restart: unless-stopped
+    # On stop davlog finishes in-flight requests (up to 30 s), makes a last commit and sends
+    # queued alerts. Docker's default of 10 s before SIGKILL can cut that short.
+    stop_grace_period: 60s
     ports:
       - "127.0.0.1:${DAVLOG_PORT:-8080}:8080"
     # Run as you (the .env file above), so ./data belongs to you and git works on it

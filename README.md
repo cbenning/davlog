@@ -105,6 +105,7 @@ services:
   davlog:
     image: ghcr.io/cbenning/davlog:latest
     restart: unless-stopped
+    stop_grace_period: 60s   # time for the last commit on shutdown
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -175,9 +176,9 @@ helixnotes-cli sync
 This puts davlog behind [Caddy](https://caddyserver.com/), which gets and renews a Let's Encrypt certificate. Run it from a checkout of this repository.
 
 ```sh
-mkdir -p data secrets
-sudo chown 10001 data                          # davlog runs as uid 10001 inside the container
-printf '%s' 'a-long-password' > secrets/password
+mkdir -p data && sudo chown 10001 data        # davlog runs as uid 10001 inside the container
+mkdir -p -m 0700 secrets
+printf '%s' 'a-long-password' | sudo install -m 0400 -o 10001 /dev/stdin secrets/password
 cp config.docker.example.toml davlog.toml      # set the username if you like
 
 DAVLOG_DOMAIN=notes.example.com docker compose -f compose.https.yaml up -d
@@ -191,6 +192,8 @@ sudo -u '#10001' git -C data log --oneline
 
 - Without `DAVLOG_DOMAIN` it serves `https://localhost` with Caddy's local CA. If ports 80 and 443 are taken, set `HTTP_PORT` and `HTTPS_PORT`.
 - Only Caddy publishes ports. davlog runs read-only with no extra capabilities, and the `Caddyfile` hides `/healthz` and `/readyz`.
+- Caddy's access log (`docker compose logs caddy`) records each client's IP; davlog only sees Caddy's.
+- The compose files give davlog 60 seconds to stop (`stop_grace_period`), so it can finish requests and make its last commit. With plain `docker run`, add `--stop-timeout 60`.
 - Don't expose davlog directly: it speaks plain HTTP with Basic auth. Any reverse proxy works; `Caddyfile` is the shortest example.
 - For a password hash instead of a file: `printf '%s' 'a-long-password' | docker compose -f compose.https.yaml run --rm -T davlog hash-password`, then set `password_hash` in `davlog.toml`.
 - `config.example.toml` documents every setting.
@@ -200,7 +203,7 @@ sudo -u '#10001' git -C data log --oneline
 ```sh
 cargo build --release
 cp config.example.toml davlog.toml        # set repo_path, listen and auth
-printf '%s' 'a-long-password' > password  # the file auth.password_file points at
+(umask 077 && printf '%s' 'a-long-password' > password)  # the file auth.password_file points at
 target/release/davlog --config davlog.toml
 ```
 
@@ -311,7 +314,7 @@ HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `D
 - **Use HTTPS.** `compose.https.yaml` is a working setup.
 - **Keep it off the open internet** if you can: Tailscale, WireGuard or an IP allowlist.
 - **Use a long random password**, or an argon2 hash.
-- **Rate-limit logins at your proxy.** Failures log `failed login peer=<address>` for fail2ban (behind a proxy that is the proxy's address). `auth.failed_login_delay` is an off-by-default extra.
+- **Rate-limit logins at your proxy.** davlog logs failures as `failed login peer=<address>`, but behind a proxy that address is the proxy's. With the shipped Caddy setup, point fail2ban at Caddy's access log instead, which has `client_ip`: a failed login is a `401` to a request that carried an `Authorization` header (logged as `REDACTED`). Many clients send one request without credentials first and get a `401` for it, so don't count those. `auth.failed_login_delay` is an off-by-default extra.
 - **Prefer secret files to environment variables**, since `docker inspect` shows the environment.
 - **Give the push credential minimal access:** a deploy key or token for the one backup repository.
 - **Keep the container locked down.** The compose file uses a non-root user, a read-only filesystem and no capabilities. Consider `mem_limit` and `pids_limit`.
