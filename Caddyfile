@@ -6,6 +6,12 @@
 {$DAVLOG_DOMAIN:localhost} {
 	header Strict-Transport-Security "max-age=31536000"
 
+	# Access log (JSON, to `docker compose logs caddy`). Behind Caddy, davlog only sees Caddy's
+	# address, so this is the one place a client's IP is recorded: each entry has
+	# request.client_ip and the status. The Authorization header is logged as "REDACTED".
+	# It also records the paths requested, which are your file names.
+	log
+
 	# /healthz and /readyz are for the container's own checks. They need no login and show
 	# no file names, but there is no reason to publish them. To let an uptime monitor reach
 	# /readyz, delete this block.
