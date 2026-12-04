@@ -312,7 +312,12 @@ fn hash_password_on_a_terminal_prompts_without_echo() {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode("u:s3cret")
     );
-    assert!(davlog::auth::check(&auth, Some(&header)));
+    // Checked through the public `Authenticator`, as the server does.
+    let authenticator = std::sync::Arc::new(davlog::auth::Authenticator::new(auth));
+    let accepted = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(authenticator.check(Some(&header)));
+    assert!(accepted);
     assert!(
         !screen.lock().unwrap().contains("s3cret"),
         "the password was echoed: {:?}",
