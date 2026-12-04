@@ -245,7 +245,8 @@ fn divergence_details(
     let (intro, git) = if container {
         (
             format!(
-                "These commands run in the repository, which davlog sees at {dir}. In Docker that is the directory you mounted there, and the image has no git, so run them on the host, from that directory, as the user that owns it:\n  cd <the directory mounted at {dir}>"
+                "These commands run in the repository, which {} sees at {dir}. In Docker that is the directory you mounted there, and the image has no git, so run them on the host, from that directory, as the user that owns it:\n  cd <the directory mounted at {dir}>",
+                crate::brand::NAME
             ),
             format!("sudo -u '#{uid}' git"),
         )
