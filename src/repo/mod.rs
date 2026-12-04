@@ -422,6 +422,13 @@ enum Unstaged {
     Failed(anyhow::Error),
 }
 
+/// libgit2's OS-class messages for a file that was shorter than its size when it was
+/// looked at (it reads the file to add it, or to hash it while adding a folder).
+const SIZE_CHANGED_WHILE_READ: [&str; 2] = [
+    "failed to read file into stream",
+    "error reading file for hashing",
+];
+
 /// Errors libgit2 reports when a file is removed or replaced while it reads it: the file
 /// is gone, or it has a different size than when it was looked at. They come from other
 /// requests working in the same folder, which is normal under load. Out of space, out of
@@ -441,13 +448,17 @@ fn is_transient(e: &anyhow::Error) -> bool {
                 || (g.class() == git2::ErrorClass::Filesystem
                     && (message == "file changed before we could read it"
                         || message.starts_with("could not read (expected")))
-                // libgit2 appends errno to this one; it is stale (or ENOENT) when the size
+                // libgit2 appends errno to these; it is stale (or ENOENT) when the size
                 // differed, and the real reason when the read itself failed
                 || (g.class() == git2::ErrorClass::Os
-                    && matches!(
-                        message.strip_prefix("failed to read file into stream: "),
-                        Some("" | "No such file or directory")
-                    ))
+                    && SIZE_CHANGED_WHILE_READ.iter().any(|prefix| {
+                        matches!(
+                            message
+                                .strip_prefix(prefix)
+                                .and_then(|rest| rest.strip_prefix(": ")),
+                            Some("" | "No such file or directory")
+                        )
+                    }))
         }) || cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
@@ -587,6 +598,12 @@ mod tests {
                 ErrorClass::Os,
                 "failed to read file into stream: No such file or directory",
             ),
+            // hashing a file while adding a folder
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "error reading file for hashing: ",
+            ),
             anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)),
         ] {
             assert!(is_transient(&e), "{e:#}");
@@ -612,6 +629,11 @@ mod tests {
                 ErrorCode::GenericError,
                 ErrorClass::Os,
                 "failed to read file into stream: Input/output error",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "error reading file for hashing: Input/output error",
             ),
             err(
                 ErrorCode::Locked,
