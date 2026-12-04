@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 pub mod email;
 
@@ -29,6 +31,8 @@ pub enum EventKind {
     ForeignGitState,
     DiskLow,
     MaintenanceFailed,
+    /// A core part of the server (the committer, the HTTP server, a background task) died.
+    ComponentStopped,
     Recovered(Box<EventKind>),
 }
 
@@ -42,6 +46,7 @@ impl EventKind {
             EventKind::ForeignGitState => "foreign_git_state",
             EventKind::DiskLow => "disk_low",
             EventKind::MaintenanceFailed => "maintenance_failed",
+            EventKind::ComponentStopped => "component_stopped",
             EventKind::Recovered(_) => "recovered",
         }
     }
@@ -80,6 +85,10 @@ pub trait AlertSink: Send + Sync {
 
 /// Longest a single notifier gets to deliver one event.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest `Dispatcher::drain` waits, for all notifiers together: one send timeout, and a
+/// little more for the reply.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(SEND_TIMEOUT.as_secs() + 5);
 
 /// A channel that can deliver an alert (email, webhook, ...).
 pub trait Notifier: Send + Sync {
@@ -182,10 +191,18 @@ impl Dispatcher {
                                 continue;
                             }
                         };
-                        match tokio::time::timeout(SEND_TIMEOUT, notifier.send(&event)).await {
-                            Ok(Ok(())) => debug!(notifier = notifier.name(), "alert delivered"),
-                            Ok(Err(e)) => {
+                        // A panic in a notifier costs this one event. Without the catch it
+                        // would end the worker, and the channel would lose every later alert.
+                        let send = AssertUnwindSafe(notifier.send(&event)).catch_unwind();
+                        match tokio::time::timeout(SEND_TIMEOUT, send).await {
+                            Ok(Ok(Ok(()))) => {
+                                debug!(notifier = notifier.name(), "alert delivered")
+                            }
+                            Ok(Ok(Err(e))) => {
                                 warn!(notifier = notifier.name(), error = %e, "alert delivery failed")
+                            }
+                            Ok(Err(_)) => {
+                                error!(notifier = notifier.name(), "the notifier panicked; alert lost")
                             }
                             Err(_) => warn!(notifier = notifier.name(), "alert delivery timed out"),
                         }
@@ -223,14 +240,17 @@ impl AlertSink for Dispatcher {
 impl Dispatcher {
     /// Wait until every event queued so far has been delivered, failed or timed out.
     /// Call before exiting so a last alert is not lost.
+    /// All notifiers are waited for side by side, for at most `DRAIN_TIMEOUT` in total.
     pub async fn drain(&self) {
-        let waits = self.workers.iter().filter_map(|worker| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            worker.send(WorkerMsg::Sync(tx)).ok().map(|()| rx)
-        });
-        for rx in waits.collect::<Vec<_>>() {
-            let _ = tokio::time::timeout(SEND_TIMEOUT + Duration::from_secs(5), rx).await;
-        }
+        let waits: Vec<_> = self
+            .workers
+            .iter()
+            .filter_map(|worker| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                worker.send(WorkerMsg::Sync(tx)).ok().map(|()| rx)
+            })
+            .collect();
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, futures_util::future::join_all(waits)).await;
     }
 }
 
@@ -249,6 +269,8 @@ mod tests {
         Ok,
         Fail,
         Hang,
+        /// Panics on the first event, then delivers.
+        PanicOnce(std::sync::atomic::AtomicBool),
     }
 
     impl Mock {
@@ -282,6 +304,13 @@ mod tests {
                     }
                     Behaviour::Fail => anyhow::bail!("boom"),
                     Behaviour::Hang => std::future::pending().await,
+                    Behaviour::PanicOnce(ref panicked) => {
+                        if !panicked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            panic!("a bug in a notifier");
+                        }
+                        self.events.lock().unwrap().push(event.clone());
+                        Ok(())
+                    }
                 }
             })
         }
@@ -507,6 +536,35 @@ mod tests {
             2,
             "everything queued before drain() was delivered"
         );
+    }
+
+    /// A notifier that panics loses that one event, not every later one.
+    #[tokio::test(start_paused = true)]
+    async fn a_notifier_that_panics_still_gets_later_events() {
+        let flaky = Mock::new("flaky", Behaviour::PanicOnce(false.into()));
+        let d = Dispatcher::spawn(vec![flaky.clone()], Duration::from_secs(1));
+        d.alert(event(EventKind::CommitFailed));
+        d.alert(event(EventKind::RepoBadState));
+        d.drain().await;
+        assert_eq!(flaky.count(), 1, "the event after the panic was delivered");
+        d.alert(event(EventKind::DiskLow));
+        d.drain().await;
+        assert_eq!(flaky.count(), 2);
+    }
+
+    /// Notifiers are drained side by side against one deadline, so two stuck ones do not
+    /// add up their timeouts at shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_all_notifiers_at_once() {
+        let a = Mock::new("a", Behaviour::Hang);
+        let b = Mock::new("b", Behaviour::Hang);
+        let d = Dispatcher::spawn(vec![a, b], Duration::from_secs(1));
+        // two events each: each worker needs two send timeouts to get through its queue
+        d.alert(event(EventKind::CommitFailed));
+        d.alert(event(EventKind::RepoBadState));
+        let started = Instant::now();
+        d.drain().await;
+        assert_eq!(started.elapsed(), DRAIN_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
