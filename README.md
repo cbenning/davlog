@@ -228,10 +228,10 @@ Exit codes: 0 clean, 1 error, 2 bad usage or config, 10 needs a bootstrap answer
 |-----------|------------------|
 | The remote has commits it doesn't have | Stops pushing, emails the ahead/behind counts and fix commands, keeps serving. Resumes on its own once a push would be a fast-forward. |
 | You start a rebase or merge in its repo | Answers writes with `503`, keeps serving reads. Carries on when you finish. |
-| A commit fails | Keeps the change on disk, retries every few seconds, emails once. |
+| A commit fails | Keeps the change on disk, retries every few seconds, emails you (with reminders while it lasts). |
 | A push fails 3 times in a row | Emails you, with a hint: auth, host key or network. |
 | An upload is over `max_file_size` (100 MiB) | Returns `413`. |
-| Uncommitted changes at startup | Commits them, unless a rebase or merge is in progress. |
+| Uncommitted changes at startup | Commits them, or once a rebase or merge in progress is finished. |
 | Wrong branch with `[push]` configured | Refuses to start. |
 | A `.git/index.lock` | If davlog left it when it was killed mid-commit, removes it at the next start. Any other lock is a person's git command, however old (`git commit -a` holds it while the editor is open): writes get `503` and you get an alert. If no git command is running, remove it by hand. |
 

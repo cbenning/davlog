@@ -265,3 +265,123 @@ async fn a_path_that_cannot_be_staged_is_not_acknowledged_and_is_committed_later
     );
     f.committer.flush().await.unwrap();
 }
+
+/// Every failed attempt raises the alert again, so the dispatcher can send reminders and
+/// does not lose an alert it held back.
+#[tokio::test(start_paused = true)]
+async fn every_failed_attempt_raises_commit_failed_again() {
+    let f = fixture(CommitMode::PerRequest);
+    set_objects_readonly(f.dir.path(), true);
+    put(&f, "a.md");
+    wait_until(|| f.sink.count() == 1).await;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| f.sink.count() == 2).await;
+    set_objects_readonly(f.dir.path(), false);
+    assert_eq!(
+        f.sink.kinds(),
+        vec![EventKind::CommitFailed, EventKind::CommitFailed]
+    );
+}
+
+/// The case that went unreported: commits fail, recover, then fail again soon after. The
+/// second failure is held back by the flap guard, and must still be sent once it passes.
+#[tokio::test(start_paused = true)]
+async fn a_commit_failure_soon_after_a_recovery_is_reported_once_the_guard_passes() {
+    use davlog::notify::{Dispatcher, FLAP_GUARD};
+    let (dir, repo) = temp_repo("main");
+    let notifier = RecordingNotifier::new();
+    let dispatcher = Arc::new(Dispatcher::spawn(
+        vec![notifier.clone()],
+        Duration::from_secs(24 * 3600),
+    ));
+    let committer = Committer::spawn(
+        repo.clone(),
+        CommitConfig::default(),
+        Arc::new(Status::new()),
+        dispatcher.clone(),
+    );
+    let put = |rel: &str| {
+        write(dir.path(), rel, rel.as_bytes());
+        committer.record(Change::new(Op::Put, rel));
+    };
+    let delivered = |kind: EventKind| notifier.kinds().iter().filter(|k| **k == kind).count();
+
+    set_objects_readonly(dir.path(), true);
+    put("a.md");
+    wait_until(|| delivered(EventKind::CommitFailed) == 1).await;
+    set_objects_readonly(dir.path(), false);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let recovered = EventKind::Recovered(Box::new(EventKind::CommitFailed));
+    wait_until(|| delivered(recovered.clone()) == 1).await;
+
+    // fails again a minute later and stays broken
+    tokio::time::advance(Duration::from_secs(60)).await;
+    set_objects_readonly(dir.path(), true);
+    put("b.md");
+    let mut waited = Duration::ZERO;
+    while waited < FLAP_GUARD + Duration::from_secs(60) {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        settle().await;
+        waited += Duration::from_secs(60);
+    }
+    dispatcher.drain().await;
+    set_objects_readonly(dir.path(), false);
+    assert_eq!(
+        delivered(EventKind::CommitFailed),
+        2,
+        "{:?}",
+        notifier.kinds()
+    );
+}
+
+/// Changes left on disk (by a crash, or by a person) go through the committer, so a
+/// failure is retried, shows in the status and alerts, and its recovery is reported.
+#[tokio::test(start_paused = true)]
+async fn a_failed_commit_of_the_whole_tree_is_retried_and_recovers() {
+    let f = fixture(CommitMode::PerRequest);
+    // on disk, never recorded as a change
+    write(f.dir.path(), "left-behind.md", b"x");
+    set_objects_readonly(f.dir.path(), true);
+    assert!(f.committer.commit_all("at startup").await.is_err());
+    assert_eq!(f.sink.kinds(), vec![EventKind::CommitFailed]);
+    assert!(f.status.snapshot().commit_failing);
+    set_objects_readonly(f.dir.path(), false);
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| head_paths(&f.repo) == vec!["left-behind.md"]).await;
+    wait_until(|| !f.status.snapshot().commit_failing).await;
+    assert!(f.status.snapshot().last_commit_unix.is_some());
+    assert_eq!(
+        f.sink.kinds(),
+        vec![
+            EventKind::CommitFailed,
+            EventKind::Recovered(Box::new(EventKind::CommitFailed))
+        ]
+    );
+    let message = f.repo.with_repository(|r| {
+        r.head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .message()
+            .unwrap()
+            .to_string()
+    });
+    assert_eq!(message, "davlog: commit changes found at startup");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_whole_tree_is_committed_once_a_persons_rebase_ends() {
+    let f = fixture(CommitMode::PerRequest);
+    write(f.dir.path(), "left-behind.md", b"x");
+    let rebase = f.dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    assert!(f.committer.commit_all("at startup").await.is_err());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    settle().await;
+    assert_eq!(commit_count(&f.repo), 0);
+    std::fs::remove_dir(&rebase).unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    wait_until(|| head_paths(&f.repo) == vec!["left-behind.md"]).await;
+    assert!(f.sink.kinds().is_empty(), "{:?}", f.sink.kinds());
+}
