@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+- **A COPY, MOVE or DELETE aimed at the root or at a folder containing the source no longer empties the tree** (#30). `dav-server` deletes an existing destination before it asks the file system to copy or move, and empties a folder before it removes the folder itself, so davlog's own refusal came too late. `DELETE /`, a COPY or MOVE to `/`, and `MOVE /d/x.md` to `/d` each deleted and committed every file under the target while the client was told the request failed. These requests, and any COPY or MOVE whose source and destination overlap, are now refused with 403 before anything is touched.
+
 ## 1.0.2 - 2026-11-26
 
 Security and dependency fixes:

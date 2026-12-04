@@ -319,6 +319,103 @@ fn path_is_utf8(path: &str) -> bool {
     std::str::from_utf8(&decoded).is_ok()
 }
 
+/// A request path or Destination as dav-server resolves it: query cut off, segments
+/// percent-decoded, and empty, `.` and `..` segments resolved. `None` where dav-server
+/// refuses the path itself.
+fn dav_segments(path: &str) -> Option<Vec<Vec<u8>>> {
+    if !path.starts_with('/') || path.bytes().any(|b| !(32..=126).contains(&b)) {
+        return None;
+    }
+    let path = match path.find(['?', '#']) {
+        Some(i) if path.as_bytes()[i] == b'#' => return None,
+        Some(i) => &path[..i],
+        None => path,
+    };
+    let mut segments = Vec::new();
+    for raw in path.split('/') {
+        let segment = percent_decode(raw.as_bytes());
+        match segment.as_slice() {
+            b"" | b"." => {}
+            b".." => {
+                segments.pop()?;
+            }
+            s if s.contains(&0) || s.contains(&b'/') => return None,
+            _ => segments.push(segment),
+        }
+    }
+    Some(segments)
+}
+
+fn percent_decode(raw: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                raw.get(i + 1).and_then(|&b| hex(b)),
+                raw.get(i + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The path part of a Destination header, read the way dav-server reads it.
+fn destination_path(value: &str) -> Option<String> {
+    if value.starts_with('/') {
+        return Some(value.to_string());
+    }
+    value.parse::<url::Url>().ok().map(|u| u.path().to_string())
+}
+
+/// dav-server deletes an existing COPY or MOVE destination before it asks the filesystem
+/// to copy or move, and empties a folder before it removes the folder, so the
+/// filesystem's own refusal to touch the root comes too late: the tree is gone by then.
+/// Refuse here instead: deleting the root, and a COPY or MOVE whose source and
+/// destination overlap (the same path, the root, or one inside the other).
+fn refuse_overlap(req: &Request<Incoming>) -> Option<Response<Body>> {
+    let method = req.method().as_str();
+    if !matches!(method, "DELETE" | "COPY" | "MOVE") {
+        return None;
+    }
+    let bad_path = || text_response(StatusCode::BAD_REQUEST, "the path is not valid\n");
+    let Some(source) = dav_segments(req.uri().path()) else {
+        return Some(bad_path());
+    };
+    if method == "DELETE" {
+        return source
+            .is_empty()
+            .then(|| text_response(StatusCode::FORBIDDEN, "the root folder cannot be deleted\n"));
+    }
+    // A missing Destination is dav-server's to refuse (400).
+    let value = req.headers().get("destination")?;
+    let Some(dest) = value
+        .to_str()
+        .ok()
+        .and_then(destination_path)
+        .and_then(|p| dav_segments(&p))
+    else {
+        return Some(text_response(
+            StatusCode::BAD_REQUEST,
+            "the Destination header is not valid\n",
+        ));
+    };
+    let overlap = source.starts_with(&dest) || dest.starts_with(&source);
+    overlap.then(|| {
+        text_response(
+            StatusCode::FORBIDDEN,
+            "the source and the destination overlap\n",
+        )
+    })
+}
+
 /// `dav-server` writes `<D:getetag>` without the quotes RFC 4918 requires (its `ETag`
 /// header has them). Strict clients treat an unquoted value as weak and refuse to
 /// overwrite or delete on it, so quote every plain value.
@@ -448,6 +545,10 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         return text_response(StatusCode::BAD_REQUEST, "path is not valid UTF-8\n");
     }
 
+    if let Some(refused) = refuse_overlap(&req) {
+        return refused;
+    }
+
     let mutating = is_mutating(req.method());
     if mutating {
         let foreign = ctx.repo.foreign_state();
@@ -524,6 +625,47 @@ mod tests {
     fn already_quoted_weak_and_empty_values_are_left_alone() {
         let xml = "<D:getetag>\"q\"</D:getetag><D:getetag>W/\"w\"</D:getetag><D:getetag></D:getetag><D:getetag/>";
         assert_eq!(quote_getetag_values(xml), xml);
+    }
+
+    fn segs(path: &str) -> Option<Vec<String>> {
+        dav_segments(path).map(|v| {
+            v.into_iter()
+                .map(|s| String::from_utf8(s).unwrap())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn dav_segments_resolve_like_dav_server() {
+        assert_eq!(segs("/"), Some(vec![]));
+        assert_eq!(segs("//./d/../"), Some(vec![]));
+        assert_eq!(
+            segs("/%2e/a%20b/c?x=/.."),
+            Some(vec!["a b".into(), "c".into()])
+        );
+        assert_eq!(segs("/a/../.."), None, "above the root");
+        assert_eq!(segs("/a#f"), None, "fragment");
+        assert_eq!(segs("/a%2fb"), None, "encoded slash");
+        assert_eq!(segs("/a%00"), None, "NUL");
+        assert_eq!(segs("relative"), None);
+    }
+
+    #[test]
+    fn destination_path_reads_urls_like_dav_server() {
+        let root = |v: &str| destination_path(v).and_then(|p| dav_segments(&p));
+        for value in [
+            "http://h",
+            "http://h/",
+            "http://h/#frag",
+            "http://h/?q",
+            "http://h/\t",
+            "HTTP://user@h:8080/a/..",
+            "http:/x", // the url crate reads "x" as the host
+            "/",
+        ] {
+            assert_eq!(root(value), Some(vec![]), "{value:?}");
+        }
+        assert_eq!(destination_path("not a url"), None);
     }
 
     #[test]

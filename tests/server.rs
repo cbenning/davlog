@@ -321,6 +321,142 @@ async fn recursive_delete_response_waits_until_all_children_are_committed() {
     assert!(!s.dir.path().join("d").exists());
 }
 
+/// A tree of `/top.md`, `/d/x.md` and `/d/y.md`, all committed.
+async fn start_with_tree() -> (Running, reqwest::Client) {
+    let s = start("").await;
+    let c = client();
+    req(&c, "MKCOL", &s.url("/d/")).send().await.unwrap();
+    for path in ["/top.md", "/d/x.md", "/d/y.md"] {
+        let r = req(&c, "PUT", &s.url(path)).body("x").send().await.unwrap();
+        assert!(r.status().is_success(), "PUT {path}: {}", r.status());
+    }
+    assert_eq!(head_paths(&s.repo), ["d/x.md", "d/y.md", "top.md"]);
+    (s, c)
+}
+
+fn assert_tree_untouched(s: &Running, what: &str) {
+    for path in ["top.md", "d/x.md", "d/y.md"] {
+        assert!(
+            s.dir.path().join(path).exists(),
+            "{what}: {path} was removed"
+        );
+    }
+    assert_eq!(
+        head_paths(&s.repo),
+        ["d/x.md", "d/y.md", "top.md"],
+        "{what}: a commit removed files"
+    );
+}
+
+#[tokio::test]
+async fn delete_of_the_root_is_refused_and_removes_nothing() {
+    let (s, c) = start_with_tree().await;
+    for path in ["/", "//", "/./", "/d/.."] {
+        let r = req(&c, "DELETE", &s.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "DELETE {path}");
+        assert_tree_untouched(&s, &format!("DELETE {path}"));
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_onto_the_root_is_refused_and_removes_nothing() {
+    let (s, c) = start_with_tree().await;
+    let absolute = s.url("/");
+    let host_only = s.url("");
+    for method in ["COPY", "MOVE"] {
+        for dest in [absolute.as_str(), host_only.as_str(), "/", "/./", "/d/.."] {
+            let r = req(&c, method, &s.url("/top.md"))
+                .header("destination", dest)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} /top.md -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} /top.md -> {dest}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_onto_an_ancestor_of_the_source_is_refused() {
+    let (s, c) = start_with_tree().await;
+    for method in ["COPY", "MOVE"] {
+        for dest in ["/d", "/d/", "/d/x.md/.."] {
+            let r = req(&c, method, &s.url("/d/x.md"))
+                .header("destination", s.url(dest))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} /d/x.md -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} /d/x.md -> {dest}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_of_a_folder_into_itself_is_refused() {
+    let (s, c) = start_with_tree().await;
+    for method in ["COPY", "MOVE"] {
+        for (src, dest) in [("/d/", "/d/"), ("/d", "/d/"), ("/d/", "/d/sub/")] {
+            let r = req(&c, method, &s.url(src))
+                .header("destination", s.url(dest))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {src} -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} {src} -> {dest}"));
+            assert!(
+                !s.dir.path().join("d/sub").exists(),
+                "{method} {src} -> {dest}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_and_move_to_a_sibling_still_work_and_may_overwrite() {
+    let (s, c) = start_with_tree().await;
+    let r = req(&c, "COPY", &s.url("/d/x.md"))
+        .header("destination", s.url("/d/y.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::NO_CONTENT,
+        "COPY over an existing file"
+    );
+    let r = req(&c, "MOVE", &s.url("/top.md"))
+        .header("destination", s.url("/d/top.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "MOVE to a new name");
+    let r = req(&c, "COPY", &s.url("/d/"))
+        .header("destination", s.url("/e/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "COPY of a folder");
+    assert_eq!(
+        head_paths(&s.repo),
+        [
+            "d/top.md", "d/x.md", "d/y.md", "e/top.md", "e/x.md", "e/y.md"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn lock_and_unlock_work() {
     let s = start("").await;
