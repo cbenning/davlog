@@ -42,6 +42,8 @@ impl PushError {
         match (e.code(), e.class()) {
             (ErrorCode::Auth, _) => PushError::Auth(msg),
             (ErrorCode::Certificate, _) => PushError::HostKey(msg),
+            // "remote 'origin' does not exist": a configuration problem, not connectivity
+            (ErrorCode::NotFound, ErrorClass::Config) => PushError::Other(msg),
             (ErrorCode::NotFound, _) => PushError::Network(msg),
             (
                 _,
@@ -226,8 +228,10 @@ impl Repo {
     }
 
     /// Ahead/behind counts against the remote-tracking ref (call `fetch_branch` first).
+    /// With unrelated histories or a missing remote branch this walks the whole history,
+    /// so it uses its own handle: commits must not wait for it.
     pub fn divergence(&self, cfg: &PushConfig) -> Result<Divergence> {
-        let repo = self.lock();
+        let repo = self.network_handle()?;
         let local = repo.refname_to_id(&local_ref(cfg))?;
         let remote_tip = match repo.refname_to_id(&tracking_ref(cfg)) {
             Ok(oid) => Some(oid),
@@ -305,6 +309,11 @@ mod tests {
         ));
         assert!(matches!(
             e(ErrorCode::GenericError, ErrorClass::Config),
+            PushError::Other(_)
+        ));
+        // a remote missing from the config is not a network problem
+        assert!(matches!(
+            e(ErrorCode::NotFound, ErrorClass::Config),
             PushError::Other(_)
         ));
     }

@@ -175,6 +175,68 @@ async fn startup_on_the_wrong_branch_with_push_configured_alerts_and_errors() {
     );
 }
 
+/// Without [push], commits go to whatever branch HEAD is on at startup. A detached HEAD
+/// would make commits that no branch keeps, so the server refuses to start.
+#[tokio::test]
+async fn startup_with_a_detached_head_refuses_to_start_and_alerts() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    let tip = local_tip(&repo);
+    repo.with_repository(|r| r.set_head_detached(tip)).unwrap();
+    let n = RecordingNotifier::new();
+    let result = app::start(cfg(dir.path(), ""), opts(&n), None).await;
+    let Err(AppError::Other(e)) = result else {
+        panic!("expected an error");
+    };
+    assert!(format!("{e:#}").contains("detached"), "{e:#}");
+    assert_eq!(n.kinds(), vec![EventKind::RepoBadState]);
+}
+
+/// A person's `git switch` while the server runs pauses writes and commits, like a rebase,
+/// instead of committing onto the other branch.
+#[tokio::test]
+async fn a_branch_switch_while_running_holds_writes_until_head_is_back() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+
+    let outside = git2::Repository::open(dir.path()).unwrap();
+    let tip = outside.head().unwrap().peel_to_commit().unwrap();
+    outside.branch("fix", &tip, false).unwrap();
+    outside.set_head("refs/heads/fix").unwrap();
+    let r = req("PUT", url(&app, "/b.md"))
+        .body("z")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    wait_until(|| n.kinds().contains(&EventKind::ForeignGitState)).await;
+    let summary = n.events.lock().unwrap()[0].summary.clone();
+    assert!(summary.contains("no longer on main"), "{summary}");
+
+    outside.set_head("refs/heads/main").unwrap();
+    let r = req("PUT", url(&app, "/b.md"))
+        .body("z")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(head_paths(&repo), vec!["a.md", "b.md"]);
+    assert_eq!(
+        outside.refname_to_id("refs/heads/fix").unwrap(),
+        tip.id(),
+        "nothing was committed to the other branch"
+    );
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn startup_with_rebase_state_serves_reads_blocks_writes_and_alerts() {
     setup();

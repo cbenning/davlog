@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod auth;
@@ -76,6 +76,9 @@ pub enum ForeignState {
     None,
     RebaseOrMerge,
     IndexLock,
+    /// HEAD no longer points at the branch the server commits to: a person switched
+    /// branches or checked out a commit.
+    WrongBranch,
 }
 
 /// A commit was not made because a person has git state in `.git`. Nothing was changed;
@@ -132,6 +135,8 @@ struct Inner {
     own_index_writes: AtomicU64,
     /// File in `.git` that exists while the server writes the index (see `write_index`).
     own_index_write_marker: PathBuf,
+    /// `refs/heads/<branch>`, once `require_head_on` has been called.
+    expected_head: OnceLock<String>,
 }
 
 impl Repo {
@@ -163,12 +168,40 @@ impl Repo {
                 maintenance: Mutex::new(()),
                 own_index_writes: AtomicU64::new(0),
                 own_index_write_marker,
+                expected_head: OnceLock::new(),
             }),
         })
     }
 
     pub fn workdir(&self) -> &Path {
         &self.inner.workdir
+    }
+
+    /// From now on HEAD must point at `refs/heads/<branch>`. Anything else, another branch
+    /// or a detached HEAD, counts as a person's git state: commits, pushes and writes wait
+    /// until HEAD is back. Only the first call has an effect.
+    pub fn require_head_on(&self, branch: &str) {
+        let _ = self.inner.expected_head.set(format!("refs/heads/{branch}"));
+    }
+
+    /// The branch set with `require_head_on`.
+    pub fn required_branch(&self) -> Option<&str> {
+        self.inner
+            .expected_head
+            .get()
+            .and_then(|r| r.strip_prefix("refs/heads/"))
+    }
+
+    /// True if HEAD is not the symbolic ref `require_head_on` asked for. Reads `.git/HEAD`
+    /// directly (git replaces it atomically), so it needs neither the mutex nor libgit2.
+    fn head_moved(&self) -> bool {
+        let Some(expected) = self.inner.expected_head.get() else {
+            return false;
+        };
+        match std::fs::read_to_string(self.inner.gitdir.join("HEAD")) {
+            Ok(text) => text.trim_end().strip_prefix("ref: ") != Some(expected.as_str()),
+            Err(_) => true,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Repository> {
@@ -251,6 +284,8 @@ impl Repo {
         let git = &self.inner.gitdir;
         let state = if markers_present(git) {
             ForeignState::RebaseOrMerge
+        } else if self.head_moved() {
+            ForeignState::WrongBranch
         } else if git.join("index.lock").exists() {
             ForeignState::IndexLock
         } else {
@@ -347,6 +382,9 @@ impl Repo {
         let git = &self.inner.gitdir;
         if markers_present(git) {
             return ForeignState::RebaseOrMerge;
+        }
+        if self.head_moved() {
+            return ForeignState::WrongBranch;
         }
         // Read the counter on both sides of the look at the lock. If an own write was in
         // progress at either moment, or one started or ended in between, the lock seen may
@@ -482,14 +520,16 @@ fn fingerprint(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
     })
 }
 
-/// Stage a path, trying again a few times if it changes underneath us.
+/// Stage a path, trying again a few times if it changes underneath us. The retries do not
+/// wait: this runs under the repo mutex, which every commit and request check needs. A path
+/// that is still changing is left to the committer, which looks at it again shortly.
 fn stage_with_retry(
     repo: &Repository,
     index: &mut git2::Index,
     workdir: &Path,
     rel: &str,
 ) -> std::result::Result<(), Unstaged> {
-    const ATTEMPTS: u32 = 8;
+    const ATTEMPTS: u32 = 4;
     let full = workdir.join(rel);
     let mut attempt = 1;
     loop {
@@ -503,7 +543,6 @@ fn stage_with_retry(
         if attempt == ATTEMPTS {
             return Err(Unstaged::Changing(e));
         }
-        std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
         attempt += 1;
     }
 }

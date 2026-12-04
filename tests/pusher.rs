@@ -342,3 +342,20 @@ async fn failures_then_a_divergence_then_a_push_clear_push_failing_once() {
         ]
     );
 }
+
+/// A person switched branches: the pusher must not report the stale branch as up to date.
+#[tokio::test]
+async fn a_head_moved_off_the_branch_skips_the_push() {
+    let mut f = fixture();
+    f.repo.require_head_on("main");
+    commit(&f.repo, f.dir.path(), "a.md", "one", "first");
+    let outside = Repository::open(f.dir.path()).unwrap();
+    let ours = outside.head().unwrap().peel_to_commit().unwrap();
+    outside.branch("fix", &ours, false).unwrap();
+    outside.set_head("refs/heads/fix").unwrap();
+    assert_eq!(f.pusher.tick().await, TickOutcome::Skipped);
+    assert_eq!(tip(&f.url), None, "nothing pushed");
+    assert!(f.status.snapshot().last_push_unix.is_none());
+    outside.set_head("refs/heads/main").unwrap();
+    assert_eq!(f.pusher.tick().await, TickOutcome::Pushed);
+}
