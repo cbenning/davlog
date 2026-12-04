@@ -289,7 +289,7 @@ For SSH remotes:
 - `known_hosts` must list every host key type the server might offer. For GitHub: `gh api meta --jq '.ssh_keys[]' | sed 's/^/github.com /' > known_hosts`. Hashed `|1|` entries are ignored.
 - Use a deploy key limited to the one backup repository: `ssh-keygen -t ed25519 -N "" -f davlog_ssh_key`, then add the `.pub` file with write access.
 
-HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `DAVLOG_SMTP_PASSWORD`, `DAVLOG_PUSH_TOKEN` and `DAVLOG_PUSH_SSH_PASSPHRASE`, which win over files.
+HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `DAVLOG_SMTP_PASSWORD`, `DAVLOG_PUSH_TOKEN` and `DAVLOG_PUSH_SSH_PASSPHRASE`, which win over files. Secret files must be outside the data directory; davlog refuses to start otherwise.
 
 ## Other things worth knowing
 
