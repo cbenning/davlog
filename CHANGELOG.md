@@ -38,7 +38,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
   - Error bodies are labelled `text/plain`.
   - The `Server` header no longer includes the version.
 - Credentials in the config are checked more strictly (#48, #53):
-  - The SMTP login is optional, and is refused over plain SMTP unless the relay is on localhost.
+  - The SMTP login is optional, and is refused over plain SMTP unless the relay is on localhost. **Upgrade note:** a `[[notify.email]]` entry with `tls = "none"` and a relay on another host no longer starts with a username and password. Remove them if the relay accepts mail without a login, or switch to `starttls` or `tls`.
   - A password in `push.url` is refused.
   - An SSH remote needs `ssh_key` and a `known_hosts`, and is never checked against the home directory's `known_hosts`.
 
