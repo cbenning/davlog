@@ -32,6 +32,67 @@ fn first_commit_on_unborn_head() {
 }
 
 #[test]
+fn a_client_written_gitattributes_does_not_change_the_committed_bytes() {
+    let (dir, repo) = temp_repo("main");
+    write(
+        dir.path(),
+        ".gitattributes",
+        b"* text eol=lf ident\n*.txt crlf\n",
+    );
+    let crlf = b"line one\r\nline two\r\n$Id: 0123456789abcdef $\r\n";
+    write(dir.path(), "notes.md", crlf);
+    write(dir.path(), "old.txt", crlf);
+    repo.commit_paths(
+        &s(&[".gitattributes", "notes.md", "old.txt"]),
+        "with attributes",
+        &sig(),
+    )
+    .unwrap();
+    assert_eq!(head_blob(&repo, "notes.md"), crlf, "commit_paths");
+    assert_eq!(
+        head_blob(&repo, "old.txt"),
+        crlf,
+        "commit_paths, legacy crlf"
+    );
+
+    write(dir.path(), "later.md", crlf);
+    repo.commit_all("add all", &sig()).unwrap();
+    assert_eq!(head_blob(&repo, "later.md"), crlf, "commit_all");
+}
+
+#[test]
+fn opening_keeps_a_persons_own_info_attributes() {
+    let (dir, repo) = temp_repo("main");
+    drop(repo);
+    let info = dir.path().join(".git/info/attributes");
+    std::fs::write(&info, "*.psd binary\n").unwrap();
+    Repo::open_or_init(dir.path(), "main").unwrap();
+    Repo::open_or_init(dir.path(), "main").unwrap();
+    let text = std::fs::read_to_string(&info).unwrap();
+    // Later lines win, so the person's own line must stay after davlog's.
+    assert!(text.ends_with("*.psd binary\n"), "{text}");
+    assert_eq!(
+        text.matches("!text").count(),
+        1,
+        "the override is added once: {text}"
+    );
+}
+
+#[test]
+fn the_operators_autocrlf_still_applies_over_a_client_gitattributes() {
+    let (dir, repo) = temp_repo("main");
+    let mut cfg = GitConfig::default();
+    cfg.config
+        .insert("core.autocrlf".to_string(), "true".to_string());
+    repo.apply_config(&cfg).unwrap();
+    write(dir.path(), ".gitattributes", b"* -text\n");
+    write(dir.path(), "n.md", b"a\r\nb\r\n");
+    repo.commit_paths(&s(&[".gitattributes", "n.md"]), "crlf", &sig())
+        .unwrap();
+    assert_eq!(head_blob(&repo, "n.md"), b"a\nb\n");
+}
+
+#[test]
 fn commit_paths_stages_only_named_paths() {
     let (dir, repo) = temp_repo("main");
     write(dir.path(), "a.md", b"a");
