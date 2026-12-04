@@ -2,7 +2,7 @@
 //! atomically through temp files inside `.git`, an upload size limit, symlinks never
 //! followed, and every mutation reported to a `ChangeSink`.
 //!
-//! Contract with `dav-server` 0.11 (verified by tests/davfs.rs): a PUT calls
+//! Contract with `dav-server` 0.12 (verified by tests/davfs.rs): a PUT calls
 //! `DavFile::flush` once after the last body chunk, and a recursive DELETE or COPY
 //! calls the filesystem once per child. So `flush` is the commit point for an upload,
 //! and a request can record many changes. LOCK on a missing path opens a file for
@@ -161,20 +161,15 @@ impl GitFs {
 
     /// Repo-relative path with `/` separators ("" for the root). Rejects `.git` components.
     fn rel(&self, path: &DavPath, write: bool) -> FsResult<String> {
-        let denied = if write {
-            FsError::Forbidden
-        } else {
-            FsError::NotFound
-        };
         let Ok(text) = std::str::from_utf8(path.as_bytes()) else {
-            return Err(denied);
+            return Err(denied(write));
         };
         let mut parts = Vec::new();
         for component in text.split('/') {
             match component {
                 "" | "." => {}
                 ".." => return Err(FsError::Forbidden),
-                c if is_dotgit_alias(c) => return Err(denied),
+                c if is_dotgit_alias(c) => return Err(denied(write)),
                 c => parts.push(c),
             }
         }
@@ -187,19 +182,112 @@ impl GitFs {
         for component in rel.split('/').filter(|c| !c.is_empty()) {
             current.push(component);
             match tokio::fs::symlink_metadata(&current).await {
-                Ok(md) if md.file_type().is_symlink() => {
-                    return Err(if write {
-                        FsError::Forbidden
-                    } else {
-                        FsError::NotFound
-                    });
-                }
+                Ok(md) if md.file_type().is_symlink() => return Err(denied(write)),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err(&e)),
             }
         }
         Ok(current)
+    }
+
+    /// Open an existing file for reading.
+    async fn open_read(&self, rel: String) -> FsResult<Box<dyn DavFile>> {
+        let root = self.root.clone();
+        let file = blocking(move || open_beneath(&root, &rel))
+            .await
+            .map_err(|e| io_err(&e))?;
+        let file = tokio::fs::File::from_std(file);
+        let md = file.metadata().await.map_err(|e| io_err(&e))?;
+        if md.is_dir() {
+            return Err(FsError::Forbidden);
+        }
+        Ok(Box::new(ReadFile { file }) as Box<dyn DavFile>)
+    }
+
+    /// Start an upload to `target`: a temp file that `flush` renames into place, holding a
+    /// copy of the current content unless the upload truncates.
+    async fn open_write(
+        &self,
+        rel: String,
+        target: PathBuf,
+        options: OpenOptions,
+    ) -> FsResult<Box<dyn DavFile>> {
+        if rel.is_empty() {
+            return Err(FsError::Forbidden);
+        }
+        check_new_name(&rel)?;
+        if let (Some(max), Some(size)) = (self.max_file_size, options.size)
+            && size > max
+        {
+            return Err(FsError::TooLarge);
+        }
+        let exists = match tokio::fs::symlink_metadata(&target).await {
+            Ok(md) if md.is_dir() => return Err(FsError::Forbidden),
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io_err(&e)),
+        };
+        if exists && options.create_new {
+            return Err(FsError::Exists);
+        }
+        if !exists && !options.create {
+            return Err(FsError::NotFound);
+        }
+        let parent_ok = match target.parent() {
+            Some(parent) => tokio::fs::metadata(parent)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
+            None => false,
+        };
+        if !parent_ok {
+            return Err(FsError::NotFound);
+        }
+
+        let temp = self.new_temp_path().await?;
+        let mut copied = 0;
+        if exists && !options.truncate {
+            let (root, from, to) = (self.root.clone(), rel.clone(), temp.clone());
+            copied = match blocking(move || copy_beneath(&root, &from, &to, false)).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(io_err(&e));
+                }
+            };
+        }
+        let file = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .append(options.append)
+            .open(&temp)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(io_err(&e));
+            }
+        };
+        Ok(Box::new(WriteFile {
+            file: Some(file),
+            temp,
+            target,
+            rel,
+            sink: self.sink.clone(),
+            max: self.max_file_size,
+            expected: options.size,
+            written: 0,
+            // An append (a SabreDAV PATCH with `X-Update-Range: append`) starts at the end
+            // of the copied content and stays there, like `O_APPEND`.
+            pos: if options.append { copied } else { 0 },
+            append: options.append,
+            create_only: options.create_new,
+            committed: false,
+        }) as Box<dyn DavFile>)
     }
 
     async fn new_temp_path(&self) -> FsResult<PathBuf> {
@@ -226,6 +314,16 @@ async fn detached<T: Send + 'static>(
     match tokio::spawn(work).await {
         Ok(result) => result,
         Err(_) => Err(FsError::GeneralFailure),
+    }
+}
+
+/// The error for a path a client may not use: a write is refused, while a read finds
+/// nothing there, so hidden entries (`.git`, symlinks) do not give away that they exist.
+fn denied(write: bool) -> FsError {
+    if write {
+        FsError::Forbidden
+    } else {
+        FsError::NotFound
     }
 }
 
@@ -425,95 +523,11 @@ impl DavFileSystem for GitFs {
                 || options.truncate;
             let rel = self.rel(path, writing)?;
             let target = self.resolve(&rel, writing).await?;
-
-            if !writing {
-                let (root, rel) = (self.root.clone(), rel.clone());
-                let file = blocking(move || open_beneath(&root, &rel))
-                    .await
-                    .map_err(|e| io_err(&e))?;
-                let file = tokio::fs::File::from_std(file);
-                let md = file.metadata().await.map_err(|e| io_err(&e))?;
-                if md.is_dir() {
-                    return Err(FsError::Forbidden);
-                }
-                return Ok(Box::new(ReadFile { file }) as Box<dyn DavFile>);
+            if writing {
+                self.open_write(rel, target, options).await
+            } else {
+                self.open_read(rel).await
             }
-
-            if rel.is_empty() {
-                return Err(FsError::Forbidden);
-            }
-            check_new_name(&rel)?;
-            if let (Some(max), Some(size)) = (self.max_file_size, options.size)
-                && size > max
-            {
-                return Err(FsError::TooLarge);
-            }
-            let exists = match tokio::fs::symlink_metadata(&target).await {
-                Ok(md) if md.is_dir() => return Err(FsError::Forbidden),
-                Ok(_) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_err(&e)),
-            };
-            if exists && options.create_new {
-                return Err(FsError::Exists);
-            }
-            if !exists && !options.create {
-                return Err(FsError::NotFound);
-            }
-            let parent_ok = match target.parent() {
-                Some(parent) => tokio::fs::metadata(parent)
-                    .await
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false),
-                None => false,
-            };
-            if !parent_ok {
-                return Err(FsError::NotFound);
-            }
-
-            let temp = self.new_temp_path().await?;
-            let mut copied = 0;
-            if exists && !options.truncate {
-                let (root, from, to) = (self.root.clone(), rel.clone(), temp.clone());
-                copied = match blocking(move || copy_beneath(&root, &from, &to, false)).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let _ = tokio::fs::remove_file(&temp).await;
-                        return Err(io_err(&e));
-                    }
-                };
-            }
-            let file = match tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .append(options.append)
-                .open(&temp)
-                .await
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    return Err(io_err(&e));
-                }
-            };
-            Ok(Box::new(WriteFile {
-                file: Some(file),
-                temp,
-                target,
-                rel,
-                sink: self.sink.clone(),
-                max: self.max_file_size,
-                expected: options.size,
-                written: 0,
-                // An append (a SabreDAV PATCH with `X-Update-Range: append`) starts at the end
-                // of the copied content and stays there, like `O_APPEND`.
-                pos: if options.append { copied } else { 0 },
-                append: options.append,
-                create_only: options.create_new,
-                committed: false,
-            }) as Box<dyn DavFile>)
         }
         .boxed()
     }

@@ -48,7 +48,7 @@ pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Er
 /// `Authorization` header do not each pay for an argon2 hash.
 const REMEMBER_FOR: Duration = Duration::from_secs(300);
 /// Most logins remembered at once.
-pub const MAX_REMEMBERED: usize = 128;
+const MAX_REMEMBERED: usize = 128;
 /// Most argon2 verifications running at once. Each uses about 19 MiB and a CPU core's
 /// worth of time, so this also bounds what a flood of guesses can cost.
 const MAX_PARALLEL_VERIFICATIONS: usize = 4;
@@ -82,13 +82,15 @@ impl Authenticator {
         }
     }
 
-    /// How many argon2 verifications have run (for tests and diagnostics).
-    pub fn verifications(&self) -> u64 {
+    /// How many argon2 verifications have run.
+    #[cfg(test)]
+    fn verifications(&self) -> u64 {
         self.verifications.load(Ordering::Relaxed)
     }
 
     /// How many logins are currently remembered.
-    pub fn remembered(&self) -> usize {
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
         self.remembered
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -151,7 +153,7 @@ impl Authenticator {
 
 /// True if the `Authorization` header carries the configured username and password.
 /// Both the username and the password are always checked, in constant time.
-pub fn check(auth: &AuthConfig, header: Option<&str>) -> bool {
+fn check(auth: &AuthConfig, header: Option<&str>) -> bool {
     let Some((user, pass)) = header.and_then(credentials) else {
         return false;
     };
