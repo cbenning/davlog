@@ -341,7 +341,7 @@ It doesn't shrink history: a deleted file, or a secret that was ever uploaded, s
 - **Empty directories** exist on disk but aren't in git history.
 - **Deleting a folder** can produce several commits.
 - **`/healthz` and `/readyz` are reserved** names at the top of the repository.
-- **A client-written `.gitignore`** can stop files being versioned; davlog only logs a warning.
+- **A client-written `.gitignore`** can stop files being versioned; davlog only logs a warning. A client-written `.gitattributes` has no effect on what is committed: davlog adds a line to the top of `.git/info/attributes` that clears the line-ending, `ident` and filter attributes. Commits hold the bytes that were uploaded, unless you turn on conversion yourself with `core.autocrlf` under `[git.config]`.
 - **Don't edit the data directory by hand while davlog runs.** A file rewritten in place while it's read can crash the process. Stop davlog first.
 - **One writer per repository.** No clustering or failover.
 - **SSH push** has been run against GitHub (deploy key) and a NAS. Other servers should work but are untried.
