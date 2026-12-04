@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use git2::build::RepoBuilder;
-use git2::{FetchOptions, RemoteCallbacks};
+use git2::{AutotagOption, ConfigLevel, FetchOptions, Oid, RemoteCallbacks};
 
 use crate::brand;
-use crate::config::Config;
+use crate::config::{Config, PushConfig};
 use crate::repo::{self, Repo, auth, remote_has_branch};
 
 /// Exit code when the server needs a bootstrap answer and cannot ask.
@@ -21,8 +21,12 @@ pub const EXIT_NEEDS_BOOTSTRAP_ANSWER: i32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
+    /// The directory is empty and the remote branch has history.
     RemoteHasHistory,
     FilesButNoRepo,
+    /// A repository exists but has no commits on the branch, and the remote branch has
+    /// history.
+    RemoteHasHistoryRepoEmpty,
     UnrelatedHistories,
 }
 
@@ -31,10 +35,64 @@ impl Reason {
         match self {
             Reason::RemoteHasHistory => "the remote branch already has history",
             Reason::FilesButNoRepo => "the directory has files but is not a git repository",
+            Reason::RemoteHasHistoryRepoEmpty => {
+                "the local repository has no commits yet, but the remote branch already has history"
+            }
             Reason::UnrelatedHistories => {
                 "the local repository and the remote branch have unrelated histories"
             }
         }
+    }
+
+    /// The answers that can work. Cloning needs an empty directory, so it is offered only
+    /// when there is nothing there yet.
+    pub fn choices(&self) -> &'static [Choice] {
+        match self {
+            Reason::RemoteHasHistory => &[Choice::Clone, Choice::Init, Choice::Abort],
+            Reason::FilesButNoRepo
+            | Reason::RemoteHasHistoryRepoEmpty
+            | Reason::UnrelatedHistories => &[Choice::Init, Choice::Abort],
+        }
+    }
+
+    fn explain(&self, choice: Choice) -> &'static str {
+        match (self, choice) {
+            (_, Choice::Clone) => "clone the remote branch into the directory",
+            (Reason::RemoteHasHistory | Reason::FilesButNoRepo, Choice::Init) => {
+                "initialise a repository and keep the local files"
+            }
+            (_, Choice::Init) => {
+                "keep the local repository as it is; pushing stays paused until you join the histories with git"
+            }
+            (_, Choice::Abort) => "exit without changing anything",
+        }
+    }
+
+    /// One line per offered answer, for the question.
+    fn menu(&self) -> String {
+        self.choices()
+            .iter()
+            .map(|&c| format!("  {:<6} {}", c.word(), self.explain(c)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// "init or abort", "clone, init or abort".
+    fn spoken_choices(&self) -> String {
+        let words: Vec<&str> = self.choices().iter().map(|c| c.word()).collect();
+        match words.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    }
+
+    fn choice_list(&self, separator: &str) -> String {
+        self.choices()
+            .iter()
+            .map(|c| c.word())
+            .collect::<Vec<_>>()
+            .join(separator)
     }
 }
 
@@ -53,6 +111,14 @@ pub enum Choice {
 }
 
 impl Choice {
+    pub fn word(self) -> &'static str {
+        match self {
+            Choice::Clone => "clone",
+            Choice::Init => "init",
+            Choice::Abort => "abort",
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Choice> {
         match text.trim().to_ascii_lowercase().as_str() {
             "clone" | "c" => Some(Choice::Clone),
@@ -117,18 +183,67 @@ fn branch_of(cfg: &Config) -> &str {
 /// How long startup waits for the remote when it only wants to compare histories.
 const REMOTE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Fetch the remote branch, but give up waiting after `limit`. A fetch that is still
-/// stuck keeps its own thread until libgit2's network timeout ends it.
-fn fetch_within(repo: &Repo, push: &crate::config::PushConfig, limit: Duration) -> bool {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (repo, push) = (repo.clone(), push.clone());
-    std::thread::spawn(move || {
-        let _ = tx.send(repo.fetch_branch(&push).is_ok());
-    });
-    rx.recv_timeout(limit).unwrap_or(false)
+/// The repo-local git config key that remembers an `init` answer, so the question is not
+/// asked again on every start. Its value is `init <branch> <url>`.
+fn answer_key() -> String {
+    format!("{}.bootstrap", brand::NAME)
 }
 
-/// Look at the directory and the remote and decide whether a question is needed.
+fn answer_value(push: &PushConfig) -> String {
+    format!(
+        "init {} {}",
+        push.branch,
+        push.url.as_deref().unwrap_or_default()
+    )
+}
+
+/// Whether the operator already chose to keep this repository for this remote and branch.
+fn init_was_answered(repo: &git2::Repository, push: &PushConfig) -> bool {
+    repo.config()
+        .and_then(|c| c.get_string(&answer_key()))
+        .is_ok_and(|v| v == answer_value(push))
+}
+
+/// Download the remote branch's objects without adding a remote, a ref or FETCH_HEAD, and
+/// return the remote tip (`None` if the remote has no such branch). Nothing in the
+/// repository changes that a person would see, so an `abort` afterwards leaves it as it
+/// was; the downloaded objects are unreachable and git's own gc drops them.
+fn fetch_remote_tip(path: &Path, push: &PushConfig) -> Result<Option<Oid>> {
+    let repo = git2::Repository::open(path)?;
+    let url = push.url.as_deref().context("no remote url")?;
+    let mut remote = repo.remote_anonymous(url)?;
+    let rejected = RefCell::new(None);
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(auth::credentials_callback(&push.auth));
+    callbacks.certificate_check(auth::certificate_callback(&push.auth, &rejected));
+    let mut opts = FetchOptions::new();
+    opts.remote_callbacks(callbacks);
+    opts.download_tags(AutotagOption::None);
+    let wanted = format!("refs/heads/{}", push.branch);
+    // `download` rather than `fetch`: fetch always rewrites FETCH_HEAD and updates tips.
+    remote.download(std::slice::from_ref(&wanted), Some(&mut opts))?;
+    let tip = remote
+        .list()?
+        .iter()
+        .find(|head| head.name() == wanted)
+        .map(|head| head.oid());
+    remote.disconnect()?;
+    Ok(tip)
+}
+
+/// `fetch_remote_tip`, but give up waiting after `limit`. A fetch that is still stuck
+/// keeps its own thread until libgit2's network timeout ends it.
+fn remote_tip_within(path: &Path, push: &PushConfig, limit: Duration) -> Option<Option<Oid>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (path, push) = (path.to_path_buf(), push.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_remote_tip(&path, &push).ok());
+    });
+    rx.recv_timeout(limit).ok().flatten()
+}
+
+/// Look at the directory and the remote and decide whether a question is needed. This
+/// changes nothing in the directory or the repository's config and refs.
 pub fn inspect(cfg: &Config) -> Result<Situation> {
     let path = &cfg.server.repo_path;
     let push = cfg.push.as_ref().filter(|p| p.url.is_some());
@@ -137,35 +252,31 @@ pub fn inspect(cfg: &Config) -> Result<Situation> {
     if matches!(&opened, Err(e) if e.code() == git2::ErrorCode::Owner) {
         return Err(repo::owner_error(path));
     }
-    if opened.is_ok() {
+    if let Ok(r) = opened {
         let Some(push) = push else {
             return Ok(Situation::ExistingRepo);
         };
-        let url = push.url.as_deref().unwrap_or_default();
-        let repo = Repo::open_or_init(path, &push.branch)?;
-        repo.ensure_remote(&push.remote, url)?;
-        // An unreachable or unresponsive remote must not hold up starting an existing
-        // repository, so this check is best-effort and gives up after a few seconds.
-        if !fetch_within(&repo, push, REMOTE_CHECK_TIMEOUT) {
+        if init_was_answered(&r, push) {
             return Ok(Situation::ExistingRepo);
         }
-        return repo.with_repository(|r| {
-            let local = r.refname_to_id(&format!("refs/heads/{}", push.branch)).ok();
-            let remote = r
-                .refname_to_id(&format!("refs/remotes/{}/{}", push.remote, push.branch))
-                .ok();
-            Ok(match (local, remote) {
-                (_, None) => Situation::ExistingRepo,
-                (None, Some(_)) => Situation::NeedsAnswer(Reason::RemoteHasHistory),
-                (Some(l), Some(rm)) => match r.merge_base(l, rm) {
-                    Ok(_) => Situation::ExistingRepo,
-                    Err(e) if e.code() == git2::ErrorCode::NotFound => {
-                        Situation::NeedsAnswer(Reason::UnrelatedHistories)
-                    }
-                    Err(e) => return Err(anyhow::Error::from(e)),
-                },
-            })
-        });
+        // An unreachable or unresponsive remote must not hold up starting an existing
+        // repository, so this check is best-effort and gives up after a few seconds.
+        let Some(Some(remote)) = remote_tip_within(path, push, REMOTE_CHECK_TIMEOUT) else {
+            return Ok(Situation::ExistingRepo);
+        };
+        let local = r.refname_to_id(&format!("refs/heads/{}", push.branch)).ok();
+        let Some(local) = local else {
+            return Ok(Situation::NeedsAnswer(Reason::RemoteHasHistoryRepoEmpty));
+        };
+        // A fresh handle sees the objects the fetch just wrote.
+        let r = git2::Repository::open(path)?;
+        return match r.merge_base(local, remote) {
+            Ok(_) => Ok(Situation::ExistingRepo),
+            Err(e) if e.code() == git2::ErrorCode::NotFound => {
+                Ok(Situation::NeedsAnswer(Reason::UnrelatedHistories))
+            }
+            Err(e) => Err(anyhow::Error::from(e)),
+        };
     }
 
     if !dir_is_empty(path)? {
@@ -188,13 +299,23 @@ pub fn inspect(cfg: &Config) -> Result<Situation> {
 fn needs_answer_message(reason: &Reason) -> String {
     format!(
         "{name}: cannot decide how to set up the repository: {reason}.\n\
-         Choose one with --bootstrap <choice> or the {env}_BOOTSTRAP environment variable:\n  \
-         clone  clone the remote branch into the directory\n  \
-         init   initialise a repository and keep the local files\n  \
-         abort  exit without changing anything",
+         Choose one with --bootstrap <choice> or the {env}_BOOTSTRAP environment variable:\n{menu}",
         name = brand::NAME,
         reason = reason.describe(),
         env = brand::ENV_PREFIX,
+        menu = reason.menu(),
+    )
+}
+
+fn not_offered_message(reason: &Reason, choice: Choice) -> String {
+    format!(
+        "{name}: the bootstrap answer {choice} does not work here: {reason}.\n\
+         Choose one with --bootstrap <choice> or the {env}_BOOTSTRAP environment variable:\n{menu}",
+        name = brand::NAME,
+        choice = choice.word(),
+        reason = reason.describe(),
+        env = brand::ENV_PREFIX,
+        menu = reason.menu(),
     )
 }
 
@@ -220,6 +341,13 @@ pub fn resolve(
         Situation::NeedsAnswer(reason) => reason,
     };
     if let Some(choice) = flag {
+        // An answer that cannot work is refused here, before anything is changed, rather
+        // than failing halfway through `apply`.
+        if !reason.choices().contains(&choice) {
+            return Err(ResolveError::NeedsAnswer(not_offered_message(
+                &reason, choice,
+            )));
+        }
         return Ok(action_for(choice));
     }
     let Some(term) = terminal else {
@@ -227,9 +355,11 @@ pub fn resolve(
     };
     loop {
         let prompt = format!(
-            "{}.\nWhat should {} do?\n  clone  clone the remote branch into the directory\n  init   initialise a repository and keep the local files\n  abort  exit without changing anything\nChoice [clone/init/abort]: ",
+            "{}.\nWhat should {} do?\n{}\nChoice [{}]: ",
             reason.describe(),
-            brand::NAME
+            brand::NAME,
+            reason.menu(),
+            reason.choice_list("/"),
         );
         term.output
             .write_all(prompt.as_bytes())
@@ -243,10 +373,10 @@ pub fn resolve(
         if read == 0 {
             return Err(ResolveError::NeedsAnswer(needs_answer_message(&reason)));
         }
-        if let Some(choice) = Choice::parse(&line) {
+        if let Some(choice) = Choice::parse(&line).filter(|c| reason.choices().contains(c)) {
             return Ok(action_for(choice));
         }
-        let _ = writeln!(term.output, "Please answer clone, init or abort.");
+        let _ = writeln!(term.output, "Please answer {}.", reason.spoken_choices());
     }
 }
 
@@ -320,6 +450,17 @@ pub fn apply(cfg: &Config, action: Action) -> Result<Repo> {
     let repo = Repo::open_or_init(path, branch_of(cfg))?;
     if let Some(push) = push {
         repo.ensure_remote(&push.remote, push.url.as_deref().unwrap_or_default())?;
+        if action == Action::Init {
+            // Remember the answer, or a repository whose history is unrelated to the
+            // remote's would ask the same question on every start.
+            repo.with_repository(|r| -> Result<()> {
+                r.config()?
+                    .open_level(ConfigLevel::Local)?
+                    .set_str(&answer_key(), &answer_value(push))?;
+                Ok(())
+            })
+            .context("remember the bootstrap answer")?;
+        }
     }
     Ok(repo)
 }
