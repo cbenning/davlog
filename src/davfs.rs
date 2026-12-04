@@ -315,8 +315,9 @@ impl DavFileSystem for GitFs {
             }
 
             let temp = self.new_temp_path().await?;
+            let mut copied = 0;
             if exists && !options.truncate {
-                tokio::fs::copy(&target, &temp)
+                copied = tokio::fs::copy(&target, &temp)
                     .await
                     .map_err(|e| io_err(&e))?;
             }
@@ -325,6 +326,7 @@ impl DavFileSystem for GitFs {
                 .write(true)
                 .create(true)
                 .truncate(false)
+                .append(options.append)
                 .open(&temp)
                 .await
             {
@@ -343,7 +345,10 @@ impl DavFileSystem for GitFs {
                 max: self.max_file_size,
                 expected: options.size,
                 written: 0,
-                pos: 0,
+                // An append (a SabreDAV PATCH with `X-Update-Range: append`) starts at the end
+                // of the copied content and stays there, like `O_APPEND`.
+                pos: if options.append { copied } else { 0 },
+                append: options.append,
                 committed: false,
             }) as Box<dyn DavFile>)
         }
@@ -577,6 +582,8 @@ struct WriteFile {
     expected: Option<u64>,
     written: u64,
     pos: u64,
+    /// Every write goes to the end; seeks are ignored.
+    append: bool,
     committed: bool,
 }
 
@@ -648,6 +655,11 @@ impl DavFile for WriteFile {
 
     fn seek(&'_ mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
         async move {
+            if self.append {
+                // dav-server seeks to offset 0 before an append; writing there would
+                // overwrite the start of the file.
+                return Ok(self.pos);
+            }
             let file = self.file.as_mut().ok_or(FsError::GeneralFailure)?;
             let new = file.seek(pos).await.map_err(|e| io_err(&e))?;
             self.pos = new;

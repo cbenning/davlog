@@ -1207,3 +1207,137 @@ async fn a_rebase_that_starts_during_an_upload_gives_503_and_the_change_is_kept(
     }
     assert_eq!(head_paths(&s.repo), ["late.md"]);
 }
+
+// ---- uploads whose body does not match the length they declared ----
+
+/// Send `head` (request line and headers, without the blank line) and a chunked body made
+/// of `chunks`, and return the status line's code.
+async fn chunked_put(s: &Running, head: &str, chunks: &[&[u8]]) -> u16 {
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let mut request = format!(
+        "{head}\r\nHost: x\r\nAuthorization: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        basic()
+    )
+    .into_bytes();
+    for chunk in chunks {
+        request.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        request.extend_from_slice(chunk);
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&request).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    text.split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line: {text:?}"))
+}
+
+/// `/a.md` holding "original", committed.
+async fn start_with_a_file() -> Running {
+    let s = start("").await;
+    let r = req(&client(), "PUT", &s.url("/a.md"))
+        .body("original")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    s
+}
+
+fn assert_unchanged(s: &Running, what: &str) {
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"original",
+        "{what}: the file was replaced"
+    );
+    assert_eq!(head_paths(&s.repo), ["a.md"], "{what}");
+    assert_eq!(
+        commit_count(&s.repo),
+        1,
+        "{what}: the refused upload was committed"
+    );
+    let tmp = s.dir.path().join(".git/davlog-tmp");
+    assert_eq!(
+        std::fs::read_dir(tmp).map(|d| d.count()).unwrap_or(0),
+        0,
+        "{what}: a temp file was left behind"
+    );
+}
+
+#[tokio::test]
+async fn a_ranged_put_without_a_length_is_refused_and_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nContent-Range: bytes 0-99/*",
+        &[b"0123456789"],
+    )
+    .await;
+    assert!((400..500).contains(&code), "{code}");
+    assert_unchanged(&s, "Content-Range without a length");
+}
+
+#[tokio::test]
+async fn a_body_longer_than_x_expected_entity_length_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"0123456789", b"!"],
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_unchanged(&s, "one byte too many");
+}
+
+#[tokio::test]
+async fn a_body_shorter_than_x_expected_entity_length_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"01234"],
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_unchanged(&s, "five bytes short");
+}
+
+#[tokio::test]
+async fn a_chunked_upload_with_a_matching_x_expected_entity_length_works() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"01234", b"56789"],
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"0123456789"
+    );
+    assert_eq!(commit_count(&s.repo), 2);
+}
+
+#[tokio::test]
+async fn a_ranged_put_with_a_content_length_still_works() {
+    let s = start_with_a_file().await;
+    let r = req(&client(), "PUT", &s.url("/a.md"))
+        .header("content-range", "bytes 0-1/8")
+        .body("OR")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"ORiginal"
+    );
+}
