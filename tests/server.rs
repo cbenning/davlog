@@ -733,8 +733,7 @@ async fn an_upload_that_stalls_is_cut_off_and_leaves_nothing() {
         "a stalled upload must be cut off"
     );
     assert!(!s.dir.path().join("stalled.md").exists());
-    let tmp = s.dir.path().join(".git/davlog-tmp");
-    assert_eq!(std::fs::read_dir(tmp).map(|d| d.count()).unwrap_or(0), 0);
+    assert_eq!(temp_files_left(&s).await, 0);
     assert!(head_paths(&s.repo).is_empty());
 }
 
@@ -1262,12 +1261,6 @@ fn assert_unchanged(s: &Running, what: &str) {
         1,
         "{what}: the refused upload was committed"
     );
-    let tmp = s.dir.path().join(".git/davlog-tmp");
-    assert_eq!(
-        std::fs::read_dir(tmp).map(|d| d.count()).unwrap_or(0),
-        0,
-        "{what}: a temp file was left behind"
-    );
 }
 
 #[tokio::test]
@@ -1281,6 +1274,7 @@ async fn a_ranged_put_without_a_length_is_refused_and_changes_nothing() {
     .await;
     assert!((400..500).contains(&code), "{code}");
     assert_unchanged(&s, "Content-Range without a length");
+    assert_eq!(temp_files_left(&s).await, 0);
 }
 
 #[tokio::test]
@@ -1294,6 +1288,7 @@ async fn a_body_longer_than_x_expected_entity_length_changes_nothing() {
     .await;
     assert_eq!(code, 400);
     assert_unchanged(&s, "one byte too many");
+    assert_eq!(temp_files_left(&s).await, 0);
 }
 
 #[tokio::test]
@@ -1307,6 +1302,7 @@ async fn a_body_shorter_than_x_expected_entity_length_changes_nothing() {
     .await;
     assert_eq!(code, 400);
     assert_unchanged(&s, "five bytes short");
+    assert_eq!(temp_files_left(&s).await, 0);
 }
 
 #[tokio::test]
@@ -1340,4 +1336,153 @@ async fn a_ranged_put_with_a_content_length_still_works() {
         std::fs::read(s.dir.path().join("a.md")).unwrap(),
         b"ORiginal"
     );
+}
+
+/// Temp files left in `.git/davlog-tmp`, after giving the blocking pool a moment to remove
+/// an abandoned upload's.
+async fn temp_files_left(s: &Running) -> usize {
+    let count = || {
+        std::fs::read_dir(s.dir.path().join(".git/davlog-tmp"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    for _ in 0..200 {
+        if count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    count()
+}
+
+// ---- filesystem edge cases that need the whole server ----
+
+#[tokio::test]
+async fn two_create_only_uploads_racing_give_one_file_and_one_412() {
+    let s = start("").await;
+    let head = format!(
+        "PUT /new.md HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nIf-None-Match: *\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+        basic()
+    );
+    let mut first = TcpStream::connect(s.addr).await.unwrap();
+    let mut second = TcpStream::connect(s.addr).await.unwrap();
+    first
+        .write_all(format!("{head}fir").as_bytes())
+        .await
+        .unwrap();
+    second
+        .write_all(format!("{head}sec").as_bytes())
+        .await
+        .unwrap();
+    // both have opened the file, which did not exist yet
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answer = |mut stream: TcpStream| async move {
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    };
+    first.write_all(b"st!").await.unwrap();
+    let first = answer(first).await;
+    second.write_all(b"ond").await.unwrap();
+    let second = answer(second).await;
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 412"), "{second}");
+    assert_eq!(
+        std::fs::read(s.dir.path().join("new.md")).unwrap(),
+        b"first!"
+    );
+    assert_eq!(commit_count(&s.repo), 1);
+}
+
+/// `/d/a.md` and `/d/b.md`, committed, plus an entry WebDAV does not show, made out of band.
+async fn start_with_a_hidden_entry(hidden: &str) -> (Running, reqwest::Client) {
+    let s = start("").await;
+    let c = client();
+    req(&c, "MKCOL", &s.url("/d/")).send().await.unwrap();
+    for path in ["/d/a.md", "/d/b.md", "/keep.md"] {
+        let r = req(&c, "PUT", &s.url(path)).body("x").send().await.unwrap();
+        assert!(r.status().is_success());
+    }
+    match hidden {
+        "symlink" => std::os::unix::fs::symlink("/etc", s.dir.path().join("d/link")).unwrap(),
+        alias => {
+            std::fs::create_dir_all(s.dir.path().join("d").join(alias)).unwrap();
+            std::fs::write(s.dir.path().join("d").join(alias).join("config"), "x").unwrap();
+        }
+    }
+    (s, c)
+}
+
+#[tokio::test]
+async fn a_folder_holding_entries_webdav_hides_is_not_half_deleted() {
+    for hidden in ["symlink", ".GIT", "sub/GIT~1"] {
+        let (s, c) = start_with_a_hidden_entry(hidden).await;
+        let r = req(&c, "DELETE", &s.url("/d/")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{hidden}");
+        for (method, src) in [("COPY", "/keep.md"), ("MOVE", "/keep.md")] {
+            let r = req(&c, method, &s.url(src))
+                .header("destination", s.url("/d/"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{hidden}: {method} onto /d/"
+            );
+        }
+        assert!(s.dir.path().join("d/a.md").exists(), "{hidden}");
+        assert!(s.dir.path().join("keep.md").exists(), "{hidden}");
+        assert_eq!(
+            head_paths(&s.repo),
+            ["d/a.md", "d/b.md", "keep.md"],
+            "{hidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_folder_without_hidden_entries_is_still_deleted() {
+    let (s, c) = start_with_a_hidden_entry("symlink").await;
+    std::fs::remove_file(s.dir.path().join("d/link")).unwrap();
+    let r = req(&c, "DELETE", &s.url("/d/")).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(head_paths(&s.repo), ["keep.md"]);
+}
+
+#[tokio::test]
+async fn a_repository_whose_dot_git_is_a_file_is_refused_at_startup() {
+    let (dir, _) = temp_repo("main");
+    let gitdir = tempfile::tempdir().unwrap();
+    let moved = gitdir.path().join("repo.git");
+    std::fs::rename(dir.path().join(".git"), &moved).unwrap();
+    std::fs::write(
+        dir.path().join(".git"),
+        format!("gitdir: {}\n", moved.display()),
+    )
+    .unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    let toml = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nrepo_path = \"{}\"\n[auth]\nusername = \"notes\"\n",
+        dir.path().display()
+    );
+    let cfg = Config::parse(&toml, &|k: &str| {
+        (k == "DAVLOG_PASSWORD").then(|| "pw".to_string())
+    })
+    .unwrap();
+    let status = Arc::new(Status::new());
+    let committer = Committer::spawn(
+        repo.clone(),
+        cfg.commit.clone(),
+        status.clone(),
+        RecordingSink::new(),
+    );
+    let err = match Server::bind(&cfg, repo, committer, status).await {
+        Ok(_) => panic!("a .git file was accepted"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains(".git"), "{err}");
 }

@@ -75,10 +75,21 @@ async fn put_stream(
     e.handler.handle(req).await.status()
 }
 
-fn tmp_entries(e: &Env) -> usize {
-    std::fs::read_dir(e.dir.path().join(".git/davlog-tmp"))
-        .map(|d| d.count())
-        .unwrap_or(0)
+/// Temp files left in `.git/davlog-tmp`. An abandoned upload's temp file is removed on the
+/// blocking pool, so give that a moment before counting.
+async fn tmp_entries(e: &Env) -> usize {
+    let count = || {
+        std::fs::read_dir(e.dir.path().join(".git/davlog-tmp"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    for _ in 0..200 {
+        if count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    count()
 }
 
 #[tokio::test]
@@ -125,7 +136,7 @@ async fn put_then_get_roundtrip() {
 async fn put_is_atomic_and_leaves_no_temp_files() {
     let e = env(None);
     assert_eq!(put(&e, "/a.md", b"complete").await, StatusCode::CREATED);
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
     assert_eq!(
         std::fs::read(e.dir.path().join("a.md")).unwrap(),
         b"complete"
@@ -133,7 +144,7 @@ async fn put_is_atomic_and_leaves_no_temp_files() {
     // overwrite replaces in one step
     assert_eq!(put(&e, "/a.md", b"second").await, StatusCode::NO_CONTENT);
     assert_eq!(std::fs::read(e.dir.path().join("a.md")).unwrap(), b"second");
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
 }
 
 #[tokio::test]
@@ -270,7 +281,7 @@ async fn oversize_put_with_content_length_is_413() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert!(!e.dir.path().join("big.bin").exists());
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
     assert_eq!(put(&e, "/ok.bin", &[0u8; 10]).await, StatusCode::CREATED);
     assert!(e.changes.all().iter().all(|c| c.path != "big.bin"));
 }
@@ -286,7 +297,7 @@ async fn oversize_chunked_put_is_cut_off_and_temp_removed() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(!e.dir.path().join("big.bin").exists());
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
     assert!(e.changes.all().is_empty());
 }
 
@@ -312,7 +323,7 @@ async fn client_disconnect_mid_upload_leaves_no_temp_and_no_change() {
         std::fs::read(e.dir.path().join("keep.md")).unwrap(),
         b"original"
     );
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
     assert!(e.changes.all().is_empty());
 }
 
@@ -537,7 +548,7 @@ async fn a_short_upload_with_an_expected_length_does_not_replace_the_file() {
         b"the original content"
     );
     assert!(e.changes.all().is_empty(), "{:?}", e.changes.all());
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
 }
 
 #[tokio::test]
@@ -626,7 +637,7 @@ async fn patch_append_adds_to_the_end_and_keeps_the_original_bytes() {
         b"abcdef"
     );
     assert_eq!(e.changes.all(), vec![Change::new(Op::Put, "log.txt")]);
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
 }
 
 #[tokio::test]
@@ -643,7 +654,7 @@ async fn patch_append_counts_the_whole_file_against_the_size_limit() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(std::fs::read(e.dir.path().join("log.txt")).unwrap(), b"abc");
-    assert_eq!(tmp_entries(&e), 0);
+    assert_eq!(tmp_entries(&e).await, 0);
 }
 
 #[tokio::test]
@@ -663,4 +674,135 @@ async fn patch_with_a_byte_range_still_overwrites_in_place() {
         std::fs::read(e.dir.path().join("a.txt")).unwrap(),
         b"abXYef"
     );
+}
+
+#[tokio::test]
+async fn etag_changes_when_a_same_size_file_is_replaced_within_one_clock_tick() {
+    let e = env(None);
+    let path = e.dir.path().join("a.md");
+    put(&e, "/a.md", b"aaaa").await;
+    let etag = |h: &HeaderMap| h["etag"].to_str().unwrap().to_string();
+    let (_, before, _) = send(&e, "HEAD", "/a.md", b"", &[]).await;
+    let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    put(&e, "/a.md", b"bbbb").await;
+    // a coarse clock can give the second write the same modification time
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let (_, after, _) = send(&e, "HEAD", "/a.md", b"", &[]).await;
+    assert_ne!(etag(&before), etag(&after));
+}
+
+#[tokio::test]
+async fn a_create_only_upload_that_loses_a_race_does_not_overwrite() {
+    use dav_server::davpath::DavPath;
+    use dav_server::fs::{DavFileSystem, FsError, OpenOptions};
+
+    let e = env(None);
+    let fs = GitFs::new(e.dir.path().to_path_buf(), None, e.changes.clone());
+    let path = DavPath::new("/new.md").unwrap();
+    let create_only = OpenOptions {
+        write: true,
+        create: true,
+        create_new: true,
+        truncate: true,
+        ..Default::default()
+    };
+    // both see that the file does not exist yet
+    let mut first = fs.open(&path, create_only.clone()).await.unwrap();
+    let mut second = fs.open(&path, create_only).await.unwrap();
+    first
+        .write_bytes(Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+    second
+        .write_bytes(Bytes::from_static(b"second"))
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    assert!(matches!(second.flush().await, Err(FsError::Exists)));
+    drop((first, second));
+    assert_eq!(
+        std::fs::read(e.dir.path().join("new.md")).unwrap(),
+        b"first"
+    );
+    assert_eq!(e.changes.all(), vec![Change::new(Op::Put, "new.md")]);
+    assert_eq!(tmp_entries(&e).await, 0);
+}
+
+#[tokio::test]
+async fn names_with_control_characters_or_backslashes_cannot_be_created() {
+    let e = env(None);
+    put(&e, "/a.md", b"x").await;
+    e.changes.changes.lock().unwrap().clear();
+    for name in [
+        "a%0Ab.md",
+        "a%0D%0Ab.md",
+        "tab%09.md",
+        "nul%7F.md",
+        "a%5Cb.md",
+    ] {
+        let uri = format!("/{name}");
+        assert_eq!(
+            put(&e, &uri, b"x").await,
+            StatusCode::FORBIDDEN,
+            "PUT {uri}"
+        );
+        let (status, _, _) = send(&e, "MKCOL", &format!("{uri}/"), b"", &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "MKCOL {uri}");
+        for method in ["COPY", "MOVE"] {
+            let dest = format!("http://localhost{uri}");
+            let (status, _, _) = send(&e, method, "/a.md", b"", &[("destination", &dest)]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} to {uri}");
+        }
+    }
+    assert!(e.changes.all().is_empty(), "{:?}", e.changes.all());
+    let mut names: Vec<String> = std::fs::read_dir(e.dir.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".git", "a.md"]);
+}
+
+#[tokio::test]
+async fn a_file_with_a_bad_name_made_outside_webdav_can_still_be_removed() {
+    let e = env(None);
+    std::fs::write(e.dir.path().join("bad\nname.md"), "x").unwrap();
+    std::fs::write(e.dir.path().join("back\\slash.md"), "x").unwrap();
+    let (status, _, _) = send(&e, "DELETE", "/bad%0Aname.md", b"", &[]).await;
+    assert!(status.is_success(), "{status}");
+    let (status, _, _) = send(
+        &e,
+        "MOVE",
+        "/back%5Cslash.md",
+        b"",
+        &[("destination", "http://localhost/fixed.md")],
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    assert!(e.dir.path().join("fixed.md").exists());
+}
+
+#[tokio::test]
+async fn moving_a_folder_into_itself_is_a_client_error_and_harmless() {
+    let e = env(None);
+    send(&e, "MKCOL", "/d/", b"", &[]).await;
+    send(&e, "MKCOL", "/d/sub/", b"", &[]).await;
+    put(&e, "/d/a.md", b"x").await;
+    let (status, _, _) = send(
+        &e,
+        "MOVE",
+        "/d/",
+        b"",
+        &[("destination", "http://localhost/d/sub/inner/")],
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(e.dir.path().join("d/a.md").exists());
+    assert!(!e.dir.path().join("d/sub/inner").exists());
 }
