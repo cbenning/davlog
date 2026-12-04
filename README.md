@@ -232,7 +232,8 @@ Exit codes: 0 clean, 1 error, 2 bad usage or config, 10 needs a bootstrap answer
 | A push fails 3 times in a row | Emails you, with a hint: auth, host key or network. |
 | An upload is over `max_file_size` (100 MiB) | Returns `413`. |
 | Uncommitted changes at startup | Commits them, or once a rebase or merge in progress is finished. |
-| Wrong branch with `[push]` configured | Refuses to start. |
+| Wrong branch with `[push]` configured, or a detached HEAD | Refuses to start. |
+| Someone switches branches or checks out a commit while it runs | Treats it like a rebase: writes get `503`, commits and pushes wait until HEAD is back on the branch. |
 | A `.git/index.lock` | If davlog left it when it was killed mid-commit, removes it at the next start. Any other lock is a person's git command, however old (`git commit -a` holds it while the editor is open): writes get `503` and you get an alert. If no git command is running, remove it by hand. |
 
 Alerts go out once, then at most once per `notify.rate_limit` (24 hours) while the problem lasts, with a note when it clears. Email is the only channel so far; another takes one `Notifier` implementation and a config section.
@@ -283,7 +284,7 @@ With the Docker setup run git as `sudo -u '#10001' git -C data ...`. davlog neve
 For SSH remotes:
 
 - Set `ssh_key` and a `known_hosts` file. Unknown or changed host keys are refused.
-- `known_hosts` must list every host key type the server might offer. For GitHub: `gh api meta --jq '.ssh_keys[]' | sed 's/^/github.com /' > known_hosts`. Hashed `|1|` entries are ignored.
+- `known_hosts` must list every host key type the server might offer. For GitHub: `gh api meta --jq '.ssh_keys[]' | sed 's/^/github.com /' > known_hosts`. Hashed `|1|` entries are ignored. The port is not checked (libgit2 does not pass it on): an entry for `[host]:2222` also accepts `host` on port 22, and the other way round.
 - Use a deploy key limited to the one backup repository: `ssh-keygen -t ed25519 -N "" -f davlog_ssh_key`, then add the `.pub` file with write access.
 
 HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `DAVLOG_SMTP_PASSWORD`, `DAVLOG_PUSH_TOKEN` and `DAVLOG_PUSH_SSH_PASSPHRASE`, which win over files.

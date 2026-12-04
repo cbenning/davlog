@@ -220,3 +220,26 @@ fn a_hanging_remote_does_not_block_local_commits() {
         "a commit must not wait for a push in flight"
     );
 }
+
+/// The diagnosis can walk the whole history, so it must not hold the mutex every commit
+/// needs: it uses its own repository handle.
+#[test]
+fn divergence_does_not_wait_for_the_repo_mutex() {
+    let (_r, url, dir, repo, cfg) = synced_pair();
+    other_writer_pushes(&url, "theirs.md", "t", "their change");
+    commit(&repo, dir.path(), "b.md", "two", "our change");
+    repo.fetch_branch(&cfg).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    repo.with_repository(|_| {
+        let (repo, cfg) = (repo.clone(), cfg.clone());
+        std::thread::spawn(move || {
+            let _ = done_tx.send(repo.divergence(&cfg).map(|d| (d.ahead, d.behind)).ok());
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(
+            result,
+            Ok(Some((1, 1))),
+            "finished while the mutex was held"
+        );
+    });
+}
