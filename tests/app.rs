@@ -728,14 +728,95 @@ async fn shutdown_makes_the_final_commit_even_if_a_push_is_stuck() {
     .unwrap()
     .expect("the pusher connected");
 
+    // The pusher's flush before the push may have committed a.md. b.md arrives while the
+    // push hangs, so only the final commit at shutdown can commit it (the debounce is an hour).
+    let r = req("PUT", url(&app, "/b.md"))
+        .body("y")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    assert!(
+        !head_paths(&repo).contains(&"b.md".to_string()),
+        "b.md is still pending"
+    );
+
     let started_at = std::time::Instant::now();
     tokio::time::timeout(std::time::Duration::from_secs(20), app.shutdown())
         .await
         .expect("shutdown must not wait for the stuck push")
         .unwrap();
     assert!(started_at.elapsed() < std::time::Duration::from_secs(15));
-    assert_eq!(head_paths(&repo), vec!["a.md"], "the final commit happened");
+    assert_eq!(
+        head_paths(&repo),
+        vec!["a.md", "b.md"],
+        "the final commit happened"
+    );
     drop(_held); // close the silent connection so the stuck git call can end
+}
+
+/// A server task that died (a panic, here an abort) must not cost the final commit or the
+/// queued alerts, and its death is alerted.
+#[tokio::test]
+async fn a_dead_http_server_still_gets_the_final_commit_and_an_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = RecordingNotifier::new();
+    let app = started(
+        dir.path(),
+        "[commit]\nmode = \"debounce\"\ndebounce = \"1h\"\nmax_wait = \"2h\"\n",
+        &n,
+    )
+    .await;
+    let r = req("PUT", url(&app, "/a.md"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    app.abort_server_for_test();
+    let who = tokio::time::timeout(std::time::Duration::from_secs(5), app.failure())
+        .await
+        .expect("the dead server is noticed");
+    assert_eq!(who, "http server");
+    app.shutdown().await.unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    assert_eq!(head_paths(&repo), vec!["a.md"], "the final commit happened");
+    assert!(
+        n.kinds().contains(&EventKind::ComponentStopped),
+        "alerted: {:?}",
+        n.kinds()
+    );
+}
+
+/// If the port is taken, start fails before any background task runs: nothing is pushed.
+/// (With several runtime threads, as in production, a task spawned before the bind gets
+/// going at once; on one thread it would not run before `start` returns.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_bind_starts_no_background_tasks() {
+    use std::net::TcpListener;
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let (_remote_dir, remote_url) = bare_remote();
+
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    commit(&repo, dir.path(), "a.md", "x", "first");
+    let toml = format!(
+        "[server]\nlisten = \"127.0.0.1:{taken_port}\"\nrepo_path = \"{}\"\n[auth]\nusername = \"notes\"\n[push]\nurl = \"{remote_url}\"\nbranch = \"main\"\ninterval = \"100ms\"\n",
+        dir.path().display()
+    );
+    let cfg = Config::parse(&toml, &|k: &str| {
+        (k == "DAVLOG_PASSWORD").then(|| "pw".to_string())
+    })
+    .unwrap();
+    let n = RecordingNotifier::new();
+    let result = app::start(cfg, opts(&n), None).await;
+    assert!(result.is_err(), "the port is taken");
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(remote_tip(&remote_url), None, "nothing was pushed");
+    drop(taken);
 }
 
 #[tokio::test]
