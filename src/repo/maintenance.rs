@@ -51,6 +51,9 @@ impl Repo {
             .maintenance
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if self.person_is_working() {
+            return Ok(MaintenanceReport::default());
+        }
         let report = maintain_gitdir(&self.inner.gitdir, limits)?;
         if report.ran {
             self.after_maintenance(&report);
@@ -84,6 +87,9 @@ impl Repo {
             .maintenance
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if self.person_is_working() {
+            return Ok(MaintenanceReport::default());
+        }
         let mut command = std::process::Command::new(exe);
         command
             .arg("maintain-worker")
@@ -133,6 +139,22 @@ impl Repo {
         Ok(report)
     }
 
+    /// A person's git command may be changing the object store (a rebase or merge in a
+    /// repair, or their own `git gc`). A repack that runs alongside could delete a pack it
+    /// has not fully seen, so it waits for the next round.
+    fn person_is_working(&self) -> bool {
+        let foreign = self.foreign_state();
+        let gc = gc_running(&self.inner.gitdir);
+        if foreign != super::ForeignState::None || gc {
+            info!(
+                ?foreign,
+                gc, "skipping maintenance: a person has git state in .git"
+            );
+            return true;
+        }
+        false
+    }
+
     fn after_maintenance(&self, report: &MaintenanceReport) {
         if report.consolidated {
             info!(
@@ -145,10 +167,16 @@ impl Repo {
                 report.loose_removed
             );
         }
-        // The handle that commits use still has the replaced packs open (and their caches)
-        // until its object store is refreshed, which it only does when it misses an object.
-        if let Ok(shared) = self.lock().odb() {
-            let _ = shared.refresh();
+        // The handle that commits use still has the replaced packs open and mapped. libgit2's
+        // refresh only adds packs it has not seen and never lets go of deleted ones, so their
+        // disk space would stay in use for the life of the process. Replace the handle; the
+        // old one, and with it the last reference to the deleted packs, is dropped.
+        match Repository::open(&self.inner.gitdir) {
+            Ok(fresh) => {
+                let old = std::mem::replace(&mut *self.lock(), fresh);
+                drop(old);
+            }
+            Err(e) => warn!(error = %e, "could not reopen the repository after maintenance"),
         }
         super::release_free_memory();
     }
@@ -293,7 +321,18 @@ fn loose_objects(objects: &Path) -> Result<Vec<(Oid, PathBuf)>> {
     Ok(found)
 }
 
-/// Base names (`pack-<hash>`) of packs without a `.keep` file.
+/// True while a person's `git gc` holds its lock. git itself ignores a `gc.pid` older
+/// than 12 hours as left over from a crash, and so does this.
+fn gc_running(gitdir: &Path) -> bool {
+    const GC_PID_STALE: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+    std::fs::metadata(gitdir.join("gc.pid"))
+        .and_then(|md| md.modified())
+        .is_ok_and(|modified| modified.elapsed().map_or(true, |age| age < GC_PID_STALE))
+}
+
+/// Base names (`pack-<hash>`) of complete packs without a `.keep` file. git writes a
+/// pack's `.pack` before its `.idx`, so a pack without an index may still be being written
+/// by someone else, and its objects are not in the snapshot: it is left alone.
 fn unkept_packs(pack_dir: &Path) -> Result<Vec<String>> {
     let Ok(entries) = std::fs::read_dir(pack_dir) else {
         return Ok(Vec::new());
@@ -302,6 +341,7 @@ fn unkept_packs(pack_dir: &Path) -> Result<Vec<String>> {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if let Some(base) = name.strip_suffix(".pack")
+            && pack_dir.join(format!("{base}.idx")).exists()
             && !pack_dir.join(format!("{base}.keep")).exists()
         {
             bases.push(base.to_string());
