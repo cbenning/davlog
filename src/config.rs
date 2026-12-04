@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use bytesize::ByteSize;
@@ -175,13 +175,19 @@ pub enum EmailTls {
     None,
 }
 
+/// SMTP login. Both parts or neither: a local relay often needs no login.
+#[derive(Debug, Clone)]
+pub struct SmtpCredentials {
+    pub username: String,
+    pub password: Secret,
+}
+
 #[derive(Debug, Clone)]
 pub struct EmailConfig {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub tls: EmailTls,
-    pub username: String,
-    pub password: Secret,
+    pub credentials: Option<SmtpCredentials>,
     pub from: String,
     pub to: Vec<String>,
 }
@@ -317,7 +323,7 @@ struct RawEmail {
     smtp_host: String,
     smtp_port: Option<u16>,
     tls: Option<EmailTls>,
-    username: String,
+    username: Option<String>,
     password_file: Option<PathBuf>,
     from: String,
     to: Vec<String>,
@@ -325,8 +331,14 @@ struct RawEmail {
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
+/// Secrets lose a trailing line ending wherever they come from: an env file written on
+/// Windows would otherwise leave a `\r` at the end of the password.
+fn trim_secret(text: &str) -> Secret {
+    Secret::new(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn env_secret(env: Env, name: &str) -> Option<Secret> {
-    env(&format!("{}_{}", brand::ENV_PREFIX, name)).map(Secret::new)
+    env(&format!("{}_{}", brand::ENV_PREFIX, name)).map(|v| trim_secret(&v))
 }
 
 fn file_secret(path: &Path) -> Result<Secret, ConfigError> {
@@ -334,7 +346,126 @@ fn file_secret(path: &Path) -> Result<Secret, ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(Secret::new(text.trim_end_matches(['\r', '\n']).to_string()))
+    Ok(trim_secret(&text))
+}
+
+/// `path` made absolute against the current directory, with `.` and `..` resolved
+/// without touching the filesystem.
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `path` with symlinks resolved, for a file that may not exist yet (its directory is
+/// resolved instead).
+fn resolved(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return Some(p);
+    }
+    let path = lexical_absolute(path);
+    let dir = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(dir.join(path.file_name()?))
+}
+
+/// Whether `path` lies inside `dir`, either as written or after following symlinks.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    if lexical_absolute(path).starts_with(lexical_absolute(dir)) {
+        return true;
+    }
+    matches!((resolved(path), std::fs::canonicalize(dir)), (Some(p), Ok(d)) if p.starts_with(&d))
+}
+
+/// Refuses secret files (and `known_hosts`) inside the repository: there they would be
+/// served over WebDAV, committed and pushed, and anyone with the WebDAV password could
+/// replace them.
+fn check_outside_repo(raw: &Raw) -> Result<(), ConfigError> {
+    let repo = &raw.server.repo_path;
+    let mut files: Vec<(String, &Path)> = Vec::new();
+    if let Some(p) = &raw.auth.password_file {
+        files.push(("auth.password_file".into(), p));
+    }
+    if let Some(push) = &raw.push {
+        for (key, path) in [
+            ("push.ssh_key", &push.ssh_key),
+            ("push.ssh_passphrase_file", &push.ssh_passphrase_file),
+            ("push.known_hosts", &push.known_hosts),
+            ("push.token_file", &push.token_file),
+        ] {
+            if let Some(p) = path {
+                files.push((key.into(), p));
+            }
+        }
+    }
+    for (i, e) in raw.notify.email.iter().enumerate() {
+        if let Some(p) = &e.password_file {
+            files.push((format!("notify.email[{i}].password_file"), p));
+        }
+    }
+    for (key, path) in files {
+        if is_inside(path, repo) {
+            return invalid(format!(
+                "{key} ({}) is inside server.repo_path, where it would be served over WebDAV and committed; move it outside the repository",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// What the push url says about the transport libgit2 will pick for it.
+fn push_url_is_ssh(url: &str) -> Result<bool, ConfigError> {
+    let password_in_url = || {
+        invalid(format!(
+            "push.url must not contain a password (user:password@host); it would show up in logs and alerts. Use push.token_file or {}_PUSH_TOKEN",
+            brand::ENV_PREFIX
+        ))
+    };
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+        {
+            return password_in_url();
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        return Ok(matches!(scheme.as_str(), "ssh" | "ssh+git" | "git+ssh"));
+    }
+    // Without a scheme, libgit2 reads anything with a colon as scp-style SSH
+    // (`user@host:path`), and the rest as a local path.
+    if !url.contains(':') {
+        return Ok(false);
+    }
+    let before_path = url.split('/').next().unwrap_or_default();
+    if let Some((userinfo, _)) = before_path.split_once('@')
+        && userinfo.contains(':')
+    {
+        return password_in_url();
+    }
+    Ok(true)
 }
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
@@ -358,6 +489,11 @@ fn validate_git_key(key: &str) -> Result<(), ConfigError> {
             "git.config key `{key}` is not allowed: it would break the server"
         ));
     }
+    if lower.starts_with("include.") || lower.starts_with("includeif.") {
+        return invalid(format!(
+            "git.config key `{key}` is not allowed: an included file would bring in settings from outside this config"
+        ));
+    }
     Ok(())
 }
 
@@ -372,6 +508,7 @@ impl Config {
 
     pub fn parse(text: &str, env: Env) -> Result<Config, ConfigError> {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        check_outside_repo(&raw)?;
 
         let max_file_size = match raw.limits.max_file_size.map(|b| b.as_u64()) {
             None => Some(DEFAULT_MAX_FILE_SIZE),
@@ -404,6 +541,18 @@ impl Config {
         };
 
         let password = if let Some(secret) = env_secret(env, "PASSWORD") {
+            // The variable wins, which is easy to forget once a hash is in the config.
+            if raw.auth.password_hash.is_some() {
+                tracing::warn!(
+                    "{}_PASSWORD is set, so auth.password_hash is ignored",
+                    brand::ENV_PREFIX
+                );
+            } else if raw.auth.password_file.is_some() {
+                tracing::info!(
+                    "{}_PASSWORD is set, so auth.password_file is ignored",
+                    brand::ENV_PREFIX
+                );
+            }
             PasswordCheck::Plain(secret)
         } else {
             match (&raw.auth.password_file, &raw.auth.password_hash) {
@@ -456,6 +605,14 @@ impl Config {
         if commit.author_email.trim().is_empty() {
             return invalid("commit.author_email must not be empty");
         }
+        // libgit2 refuses some names (angle brackets, for one); find out now rather than
+        // at the first commit.
+        if let Err(e) = git2::Signature::now(&commit.author_name, &commit.author_email) {
+            return invalid(format!(
+                "commit.author_name and commit.author_email are not a valid git author: {}",
+                e.message()
+            ));
+        }
 
         let push = match raw.push {
             Some(p) if p.enabled != Some(false) => Some(build_push(p, env)?),
@@ -466,24 +623,59 @@ impl Config {
             validate_git_key(key)?;
         }
 
+        // The variable holds one password, so it may only go to one entry.
+        let env_smtp = env_secret(env, "SMTP_PASSWORD");
+        let with_username = raw
+            .notify
+            .email
+            .iter()
+            .filter(|e| e.username.is_some())
+            .count();
+        if env_smtp.is_some() && with_username > 1 {
+            return invalid(format!(
+                "{}_SMTP_PASSWORD is set, but {with_username} [[notify.email]] entries have a username, so it is unclear which one it is for; give each its own password_file",
+                brand::ENV_PREFIX
+            ));
+        }
         let mut email = Vec::new();
         for (i, e) in raw.notify.email.into_iter().enumerate() {
-            let password = match env_secret(env, "SMTP_PASSWORD") {
-                Some(s) => s,
-                None => match &e.password_file {
-                    Some(path) => file_secret(path)?,
-                    None => {
+            let credentials = match (e.username, &e.password_file) {
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return invalid(format!(
+                        "notify.email[{i}]: password_file is set but username is not"
+                    ));
+                }
+                (Some(username), file) => {
+                    let password = match (&env_smtp, file) {
+                        (Some(s), _) => s.clone(),
+                        (None, Some(path)) => file_secret(path)?,
+                        (None, None) => {
+                            return invalid(format!(
+                                "notify.email[{i}]: smtp password missing for username {username:?}: set password_file or {}_SMTP_PASSWORD, or remove username for a relay that needs no login",
+                                brand::ENV_PREFIX
+                            ));
+                        }
+                    };
+                    if username.trim().is_empty() || password.expose().is_empty() {
                         return invalid(format!(
-                            "notify.email[{i}]: smtp password missing: set password_file or {}_SMTP_PASSWORD",
-                            brand::ENV_PREFIX
+                            "notify.email[{i}]: the smtp username and password must not be empty"
                         ));
                     }
-                },
+                    Some(SmtpCredentials { username, password })
+                }
             };
             if e.to.is_empty() {
                 return invalid(format!("notify.email[{i}]: `to` must not be empty"));
             }
             let tls = e.tls.unwrap_or(EmailTls::Starttls);
+            // lettre sends AUTH whenever it has credentials, encrypted or not.
+            if tls == EmailTls::None && credentials.is_some() && !is_loopback_host(&e.smtp_host) {
+                return invalid(format!(
+                    "notify.email[{i}]: tls = \"none\" would send the smtp password unencrypted to {}; use starttls or implicit, or drop the login (allowed without tls only for a relay on localhost)",
+                    e.smtp_host
+                ));
+            }
             let smtp_port = e.smtp_port.unwrap_or(match tls {
                 EmailTls::Starttls => 587,
                 EmailTls::Implicit => 465,
@@ -493,8 +685,7 @@ impl Config {
                 smtp_host: e.smtp_host,
                 smtp_port,
                 tls,
-                username: e.username,
-                password,
+                credentials,
                 from: e.from,
                 to: e.to,
             });
@@ -502,6 +693,10 @@ impl Config {
 
         if raw.maintenance.interval.is_some_and(|d| d.is_zero()) {
             return invalid("maintenance.interval must be greater than zero");
+        }
+        // Zero would turn the rate limit off and send an alert on every check.
+        if raw.notify.rate_limit.is_some_and(|d| d.is_zero()) {
+            return invalid("notify.rate_limit must be greater than zero");
         }
 
         Ok(Config {
@@ -577,10 +772,27 @@ fn build_push(p: RawPush, env: Env) -> Result<PushConfig, ConfigError> {
     if interval.is_zero() {
         return invalid("push.interval must be greater than zero");
     }
+    if let Some(url) = &p.url
+        && push_url_is_ssh(url)?
+        && !matches!(auth, PushAuth::SshKey { .. })
+    {
+        // Without a key there is no known_hosts either, and libgit2 would fall back to
+        // the host's own ~/.ssh/known_hosts.
+        return invalid("push.url is an SSH url, which needs push.ssh_key and push.known_hosts");
+    }
+    let remote = p.remote.unwrap_or_else(|| "origin".to_string());
+    if !git2::Remote::is_valid_name(&remote) {
+        return invalid(format!("push.remote {remote:?} is not a valid remote name"));
+    }
+    // The branch goes into the push refspec, where `*` or `:` would change its meaning.
+    let branch = p.branch.unwrap_or_else(|| "main".to_string());
+    if !git2::Branch::name_is_valid(&branch).unwrap_or(false) {
+        return invalid(format!("push.branch {branch:?} is not a valid branch name"));
+    }
     Ok(PushConfig {
-        remote: p.remote.unwrap_or_else(|| "origin".to_string()),
+        remote,
         url: p.url,
-        branch: p.branch.unwrap_or_else(|| "main".to_string()),
+        branch,
         interval,
         auth,
     })
@@ -866,6 +1078,297 @@ to = ["me@example.com"]
         assert_eq!(cfg.notify.rate_limit, Duration::from_secs(12 * 3600));
         assert_eq!(cfg.notify.email.len(), 1);
         assert_eq!(cfg.notify.email[0].tls, EmailTls::Starttls);
+    }
+
+    fn email(extra: &str) -> String {
+        format!(
+            "[[notify.email]]\nsmtp_host = \"smtp.example.com\"\nfrom = \"d <a@x>\"\nto = [\"me@example.com\"]\n{extra}\n"
+        )
+    }
+
+    #[test]
+    fn an_author_that_git_rejects_is_refused() {
+        // libgit2 refuses angle brackets in a signature, so every commit would fail.
+        let err = parse("[commit]\nauthor_email = \"<a@b>\"").unwrap_err();
+        assert!(err.to_string().contains("author"), "{err}");
+        let err = parse("[commit]\nauthor_name = \"a > b\"").unwrap_err();
+        assert!(err.to_string().contains("author"), "{err}");
+    }
+
+    #[test]
+    fn smtp_credentials_are_optional() {
+        let cfg = parse(&email("tls = \"none\"").replace("smtp.example.com", "relay.lan")).unwrap();
+        assert!(cfg.notify.email[0].credentials.is_none());
+        assert_eq!(cfg.notify.email[0].smtp_port, 25);
+    }
+
+    #[test]
+    fn smtp_username_and_password_come_together() {
+        let err = parse(&email("username = \"a\"")).unwrap_err();
+        assert!(err.to_string().contains("smtp password"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("smtp");
+        std::fs::write(&file, "s\n").unwrap();
+        let err = parse(&email(&format!("password_file = \"{}\"", file.display()))).unwrap_err();
+        assert!(err.to_string().contains("username"), "{err}");
+
+        let cfg = parse(&email(&format!(
+            "username = \"a\"\npassword_file = \"{}\"",
+            file.display()
+        )))
+        .unwrap();
+        let creds = cfg.notify.email[0].credentials.as_ref().unwrap();
+        assert_eq!(creds.username, "a");
+        assert_eq!(creds.password.expose(), "s");
+    }
+
+    #[test]
+    fn smtp_credentials_without_tls_are_refused_unless_the_relay_is_local() {
+        let env = |k: &str| {
+            (k == "DAVLOG_PASSWORD" || k == "DAVLOG_SMTP_PASSWORD").then(|| "p".to_string())
+        };
+        let with_host = |host: &str| {
+            format!(
+                "{BASE}\n{}",
+                email("tls = \"none\"\nusername = \"a\"").replace("smtp.example.com", host)
+            )
+        };
+        let err = Config::parse(&with_host("smtp.example.com"), &env).unwrap_err();
+        assert!(err.to_string().contains("tls"), "{err}");
+        assert!(!err.to_string().contains("\"p\""), "{err}");
+        for host in ["localhost", "127.0.0.1", "::1", "[::1]", "LOCALHOST"] {
+            Config::parse(&with_host(host), &env).unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
+        // Encrypted transports may use credentials with any host.
+        Config::parse(
+            &format!("{BASE}\n{}", email("tls = \"starttls\"\nusername = \"a\"")),
+            &env,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_smtp_password_env_var_needs_a_single_entry_to_go_to() {
+        let env = |k: &str| {
+            (k == "DAVLOG_PASSWORD" || k == "DAVLOG_SMTP_PASSWORD").then(|| "p".to_string())
+        };
+        // Two entries with a username: the env var cannot say which one it is for.
+        let two = format!(
+            "{BASE}\n{}{}",
+            email("username = \"a\""),
+            email("username = \"b\"")
+        );
+        let err = Config::parse(&two, &env).unwrap_err();
+        assert!(err.to_string().contains("DAVLOG_SMTP_PASSWORD"), "{err}");
+
+        // A second entry without credentials (a local relay) does not take it.
+        let mixed = format!(
+            "{BASE}\n{}{}",
+            email("username = \"a\""),
+            email("tls = \"none\"").replace("smtp.example.com", "relay.lan")
+        );
+        let cfg = Config::parse(&mixed, &env).unwrap();
+        assert_eq!(
+            cfg.notify.email[0]
+                .credentials
+                .as_ref()
+                .unwrap()
+                .password
+                .expose(),
+            "p"
+        );
+        assert!(cfg.notify.email[1].credentials.is_none());
+    }
+
+    #[test]
+    fn env_secrets_are_trimmed_like_file_secrets() {
+        let env = |k: &str| match k {
+            "DAVLOG_PASSWORD" => Some("pw\r\n".to_string()),
+            "DAVLOG_PUSH_TOKEN" => Some("tok\n".to_string()),
+            _ => None,
+        };
+        let cfg = Config::parse(
+            &format!("{BASE}\n[push]\nurl = \"https://example.com/r.git\"\n"),
+            &env,
+        )
+        .unwrap();
+        match cfg.auth.password {
+            PasswordCheck::Plain(s) => assert_eq!(s.expose(), "pw"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match cfg.push.unwrap().auth {
+            PushAuth::Token { token } => assert_eq!(token.expose(), "tok"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn secret_files_inside_the_repository_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let inside = repo.join("secret");
+        std::fs::write(&inside, "s\n").unwrap();
+        // The same file through `..`, which a plain prefix check would miss.
+        let dotted = repo.join("sub").join("..").join("secret");
+        let base = format!(
+            "[server]\nlisten = \"127.0.0.1:1\"\nrepo_path = \"{}\"\n[auth]\nusername = \"u\"\n",
+            repo.display()
+        );
+        let cases = [
+            (
+                "auth.password_file",
+                format!("password_file = \"{}\"\n", inside.display()),
+            ),
+            (
+                "auth.password_file",
+                format!("password_file = \"{}\"\n", dotted.display()),
+            ),
+            (
+                "push.token_file",
+                format!(
+                    "[push]\nurl = \"https://h/r.git\"\ntoken_file = \"{}\"\n",
+                    inside.display()
+                ),
+            ),
+            (
+                "push.ssh_key",
+                format!(
+                    "[push]\nurl = \"ssh://h/r.git\"\nssh_key = \"{}\"\nknown_hosts = \"/kh\"\n",
+                    inside.display()
+                ),
+            ),
+            (
+                "push.known_hosts",
+                format!(
+                    "[push]\nurl = \"ssh://h/r.git\"\nssh_key = \"/k\"\nknown_hosts = \"{}\"\n",
+                    inside.display()
+                ),
+            ),
+            (
+                "notify.email[0].password_file",
+                email(&format!(
+                    "username = \"a\"\npassword_file = \"{}\"",
+                    inside.display()
+                )),
+            ),
+        ];
+        for (key, extra) in cases {
+            let err = Config::parse(&format!("{base}{extra}"), &pw_env).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+            assert!(err.to_string().contains("repo_path"), "{key}: {err}");
+        }
+
+        // A file next to the repository is fine.
+        let outside = dir.path().join("pw");
+        std::fs::write(&outside, "s\n").unwrap();
+        Config::parse(
+            &format!("{base}password_file = \"{}\"\n", outside.display()),
+            &no_env,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_zero_rate_limit_is_refused() {
+        let err = parse("[notify]\nrate_limit = \"0s\"").unwrap_err();
+        assert!(err.to_string().contains("notify.rate_limit"), "{err}");
+    }
+
+    #[test]
+    fn a_push_url_with_a_password_is_refused_without_echoing_it() {
+        for url in [
+            "https://me:ghp_s3cret@github.com/me/notes.git",
+            "ssh://me:s3cret@host/notes.git",
+            "me:s3cret@host:notes.git",
+        ] {
+            let err = parse(&format!(
+                "[push]\nurl = \"{url}\"\nssh_key = \"/k\"\nknown_hosts = \"/kh\""
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("password"), "{url}: {err}");
+            assert!(!err.to_string().contains("s3cret"), "{url}: {err}");
+        }
+        // A user name alone is fine.
+        parse("[push]\nurl = \"https://me@github.com/me/notes.git\"").unwrap();
+    }
+
+    #[test]
+    fn an_ssh_push_url_needs_an_ssh_key() {
+        for url in [
+            "git@github.com:me/notes.git",
+            "ssh://git@host/notes.git",
+            "host:notes.git",
+        ] {
+            let err = parse(&format!("[push]\nurl = \"{url}\"")).unwrap_err();
+            assert!(err.to_string().contains("ssh_key"), "{url}: {err}");
+        }
+        for url in [
+            "https://github.com/me/notes.git",
+            "file:///srv/backup.git",
+            "/srv/backup.git",
+            "git://127.0.0.1/r.git",
+        ] {
+            parse(&format!("[push]\nurl = \"{url}\"")).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
+
+    #[test]
+    fn invalid_push_branch_and_remote_names_are_refused() {
+        for branch in ["a*b", "a:b", "a..b", "", "-x", "a b", "HEAD"] {
+            let err = parse(&format!(
+                "[push]\nurl = \"/srv/b.git\"\nbranch = \"{branch}\""
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("push.branch"), "{branch:?}: {err}");
+        }
+        parse("[push]\nurl = \"/srv/b.git\"\nbranch = \"notes/main\"").unwrap();
+        let err = parse("[push]\nurl = \"/srv/b.git\"\nremote = \"a b\"").unwrap_err();
+        assert!(err.to_string().contains("push.remote"), "{err}");
+    }
+
+    #[test]
+    fn git_config_include_keys_are_refused() {
+        for key in ["include.path", "INCLUDE.path", "includeIf.gitdir:/x/.path"] {
+            let err = parse(&format!("[git.config]\n\"{key}\" = \"v\"")).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_password_env_var_overriding_the_config_is_logged() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            Config::parse(
+                &format!(
+                    "{BASE}\npassword_hash = \"$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$abc\"\n"
+                ),
+                &pw_env,
+            )
+            .unwrap();
+        });
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("DAVLOG_PASSWORD"), "{logged}");
+        assert!(logged.contains("password_hash"), "{logged}");
+        assert!(!logged.contains("hunter2"), "{logged}");
     }
 
     #[test]
