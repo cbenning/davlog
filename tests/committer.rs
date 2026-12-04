@@ -224,3 +224,44 @@ async fn a_rebase_caught_by_the_check_under_the_repo_lock_defers_without_an_aler
     wait_until(|| commit_count(&f.repo) == 1).await;
     assert!(f.sink.kinds().is_empty(), "{:?}", f.sink.kinds());
 }
+
+/// A path that cannot be staged must not be acknowledged as committed just because the
+/// other paths in the same commit were. It stays pending, is retried, and is committed once
+/// the problem clears.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_cannot_be_staged_is_not_acknowledged_and_is_committed_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(CommitMode::Debounce);
+    put(&f, "good.md");
+    put(&f, "bad.md");
+    let bad = f.dir.path().join("bad.md");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = f.committer.flush().await;
+    assert!(result.is_err(), "bad.md was not committed: {result:?}");
+    assert!(
+        result.unwrap_err().0.contains("bad.md"),
+        "the error names the path"
+    );
+    assert_eq!(
+        head_paths(&f.repo),
+        vec!["good.md"],
+        "the rest was committed"
+    );
+    assert_eq!(f.sink.kinds(), vec![EventKind::CommitFailed]);
+    assert!(f.status.snapshot().commit_failing);
+
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // retried by itself after the backoff, without a new change to it
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| head_paths(&f.repo) == vec!["bad.md", "good.md"]).await;
+    wait_until(|| !f.status.snapshot().commit_failing).await;
+    assert_eq!(
+        f.sink.kinds(),
+        vec![
+            EventKind::CommitFailed,
+            EventKind::Recovered(Box::new(EventKind::CommitFailed))
+        ]
+    );
+    f.committer.flush().await.unwrap();
+}

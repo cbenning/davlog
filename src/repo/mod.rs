@@ -11,7 +11,7 @@ pub mod auth;
 mod maintenance;
 mod remote;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use git2::{ConfigLevel, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature};
 pub use maintenance::{MaintenanceLimits, MaintenanceReport, run_maintenance_worker};
@@ -83,6 +83,26 @@ pub enum ForeignState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("a person has git state in .git ({0:?}); not committing")]
 pub struct ForeignStateError(pub ForeignState);
+
+/// What `commit_paths` did.
+#[derive(Debug, Default)]
+pub struct CommitOutcome {
+    /// The new commit, or `None` when nothing changed.
+    pub oid: Option<Oid>,
+    /// Paths that kept changing (or vanishing) while being read: another request is
+    /// writing them and records its own change when it finishes. Not committed yet.
+    pub changing: Vec<String>,
+    /// Paths that could not be staged although nothing was changing them (unreadable,
+    /// out of space or file descriptors, an I/O error), with the reason. Not committed.
+    pub failed: Vec<(String, String)>,
+}
+
+impl CommitOutcome {
+    /// True when every path was staged.
+    pub fn is_complete(&self) -> bool {
+        self.changing.is_empty() && self.failed.is_empty()
+    }
+}
 
 /// Anything a person leaves half-done: a rebase, a merge, a cherry-pick or revert (and the
 /// sequencer that drives multi-commit ones). The server never creates any of these.
@@ -172,14 +192,16 @@ impl Repo {
         Ok(())
     }
 
-    /// Stage the named paths (files, directories, deletions) and commit.
-    /// Returns `None` when nothing changed.
+    /// Stage the named paths (files, directories, deletions) and commit what could be
+    /// staged. Paths that could not be staged are not committed and are listed in the
+    /// outcome, so the caller can keep them and try again; `oid` is `None` when nothing
+    /// changed.
     pub fn commit_paths<S: AsRef<str>>(
         &self,
         paths: &[S],
         message: &str,
         author: &Signature<'_>,
-    ) -> Result<Option<Oid>> {
+    ) -> Result<CommitOutcome> {
         let repo = self.lock();
         self.ensure_no_foreign_state()?;
         let mut index = repo.index()?;
@@ -188,30 +210,26 @@ impl Repo {
         // costs about 40 ms in a 5,000-file repo) or this commit would build
         // on stale content and record their changes as deletions.
         index.read(false)?;
-        let mut failed = 0;
+        let mut outcome = CommitOutcome::default();
         for path in paths {
             let path = path.as_ref();
             match stage_with_retry(&repo, &mut index, &self.inner.workdir, path) {
                 Ok(()) => {}
-                Err(e) if is_transient(&e) => {
-                    // Other requests are still changing it. Whichever one it is records its
-                    // own change when it finishes, which triggers the next commit.
-                    warn!(
-                        path,
-                        "left for the next commit: it kept changing while being staged"
-                    );
+                Err(Unstaged::Changing(e)) => {
+                    warn!(path, error = %format!("{e:#}"), "left for the next commit: it kept changing while being staged");
+                    outcome.changing.push(path.to_string());
                 }
-                Err(e) => {
-                    // One unreadable file must not block every other change from being committed.
-                    failed += 1;
-                    warn!(path, error = %format!("{e:#}"), "skipping a path that could not be staged");
+                Err(Unstaged::Failed(e)) => {
+                    // One unreadable file must not block every other change from being
+                    // committed, but it is reported, not dropped.
+                    let error = format!("{e:#}");
+                    warn!(path, %error, "a path could not be staged");
+                    outcome.failed.push((path.to_string(), error));
                 }
             }
         }
-        if failed > 0 && failed == paths.len() {
-            bail!("none of the {failed} changed path(s) could be staged; see the log for why");
-        }
-        self.finish_commit(&repo, &mut index, message, author)
+        outcome.oid = self.finish_commit(&repo, &mut index, message, author)?;
+        Ok(outcome)
     }
 
     /// Stage everything in the working tree and commit. Returns `None` when clean.
@@ -396,20 +414,71 @@ fn markers_present(git: &Path) -> bool {
         .any(|name| git.join(name).exists())
 }
 
-/// A file that vanished or changed while it was being read: other requests are working in
-/// the same folder, which is normal under load.
+/// Why a path was not staged.
+enum Unstaged {
+    /// It kept changing while being read.
+    Changing(anyhow::Error),
+    /// It could not be read or stored although it was not changing.
+    Failed(anyhow::Error),
+}
+
+/// libgit2's OS-class messages for a file that was shorter than its size when it was
+/// looked at (it reads the file to add it, or to hash it while adding a folder).
+const SIZE_CHANGED_WHILE_READ: [&str; 2] = [
+    "failed to read file into stream",
+    "error reading file for hashing",
+];
+
+/// Errors libgit2 reports when a file is removed or replaced while it reads it: the file
+/// is gone, or it has a different size than when it was looked at. They come from other
+/// requests working in the same folder, which is normal under load. Out of space, out of
+/// file descriptors, I/O and permission errors are not among them: they do not go away
+/// when the other request finishes.
 fn is_transient(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause.downcast_ref::<git2::Error>().is_some_and(|g| {
+            let message = g.message();
             g.code() == git2::ErrorCode::NotFound
-                || g.class() == git2::ErrorClass::Filesystem
-                // a file removed mid-read reports a bare OS error; a permission error is
-                // the same class but will not go away by itself
+                // ENOENT or ENOTDIR deep inside a folder being added: the code is then the
+                // caller's generic one, but the message is libgit2's "could not find"
                 || (g.class() == git2::ErrorClass::Os
-                    && !g.message().to_ascii_lowercase().contains("permission denied"))
+                    && (message.starts_with("could not find '")
+                        || message.ends_with(": No such file or directory")
+                        || message.ends_with(": Not a directory")))
+                || (g.class() == git2::ErrorClass::Filesystem
+                    && (message == "file changed before we could read it"
+                        || message.starts_with("could not read (expected")))
+                // libgit2 appends errno to these; it is stale (or ENOENT) when the size
+                // differed, and the real reason when the read itself failed
+                || (g.class() == git2::ErrorClass::Os
+                    && SIZE_CHANGED_WHILE_READ.iter().any(|prefix| {
+                        matches!(
+                            message
+                                .strip_prefix(prefix)
+                                .and_then(|rest| rest.strip_prefix(": ")),
+                            Some("" | "No such file or directory")
+                        )
+                    }))
         }) || cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// What a path looks like on disk, to tell whether it changed while it was being staged.
+/// For a directory this covers entries added, removed or renamed directly in it.
+fn fingerprint(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|md| {
+        (
+            md.dev(),
+            md.ino(),
+            md.size(),
+            md.mtime(),
+            md.mtime_nsec(),
+            md.ctime(),
+            md.ctime_nsec(),
+        )
     })
 }
 
@@ -419,17 +488,23 @@ fn stage_with_retry(
     index: &mut git2::Index,
     workdir: &Path,
     rel: &str,
-) -> Result<()> {
+) -> std::result::Result<(), Unstaged> {
     const ATTEMPTS: u32 = 8;
+    let full = workdir.join(rel);
     let mut attempt = 1;
     loop {
-        match stage_path(repo, index, workdir, rel) {
-            Err(e) if is_transient(&e) && attempt < ATTEMPTS => {
-                std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
-                attempt += 1;
-            }
-            other => return other,
+        let before = fingerprint(&full);
+        let Err(e) = stage_path(repo, index, workdir, rel) else {
+            return Ok(());
+        };
+        if !is_transient(&e) && fingerprint(&full) == before {
+            return Err(Unstaged::Failed(e));
         }
+        if attempt == ATTEMPTS {
+            return Err(Unstaged::Changing(e));
+        }
+        std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+        attempt += 1;
     }
 }
 
@@ -478,4 +553,106 @@ fn remove_missing_under(index: &mut git2::Index, workdir: &Path, dir: &str) -> R
         index.remove_path(&path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{ErrorClass, ErrorCode};
+
+    fn err(code: ErrorCode, class: ErrorClass, message: &str) -> anyhow::Error {
+        anyhow::Error::from(git2::Error::new(code, class, message)).context("add a.md")
+    }
+
+    #[test]
+    fn a_file_that_vanished_or_changed_size_while_read_is_transient() {
+        for e in [
+            err(
+                ErrorCode::NotFound,
+                ErrorClass::Os,
+                "could not find 'a.md' to stat",
+            ),
+            // the same, reported through `add_all` on a folder
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "could not find '/r/d/f0.md' to open: No such file or directory",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Filesystem,
+                "file changed before we could read it",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Filesystem,
+                "could not read (expected 10 bytes, read 4)",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "failed to read file into stream: ",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "failed to read file into stream: No such file or directory",
+            ),
+            // hashing a file while adding a folder
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "error reading file for hashing: ",
+            ),
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        ] {
+            assert!(is_transient(&e), "{e:#}");
+        }
+    }
+
+    /// These do not go away when another request finishes, so a path that fails with one
+    /// must be reported, never quietly left for a next commit that may never come.
+    #[test]
+    fn resource_io_and_permission_errors_are_not_transient() {
+        for e in [
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "could not open 'a.md': Too many open files",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "failed to write object: No space left on device",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "failed to read file into stream: Input/output error",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Os,
+                "error reading file for hashing: Input/output error",
+            ),
+            err(
+                ErrorCode::Locked,
+                ErrorClass::Os,
+                "failed open - 'a.md' is locked: Permission denied",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Filesystem,
+                "could not open directory 'd'",
+            ),
+            err(
+                ErrorCode::GenericError,
+                ErrorClass::Filesystem,
+                "path too long: 'd/...'",
+            ),
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        ] {
+            assert!(!is_transient(&e), "{e:#}");
+        }
+    }
 }
