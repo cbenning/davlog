@@ -40,6 +40,8 @@ tokio = { version = "1", features = ["full"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The parser dav-server uses for the Destination header; davlog must read it the same way.
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 # Dependencies are optimized even in debug builds: argon2 is unusably slow otherwise.

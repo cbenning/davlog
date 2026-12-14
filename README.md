@@ -231,7 +231,7 @@ Exit codes: 0 clean, 1 error, 2 bad usage or config, 10 needs a bootstrap answer
 | A commit fails | Keeps the change on disk, retries every few seconds, emails you (with reminders while it lasts). The write that made the change gets an error; a file it cannot read (wrong owner or permissions) does not hold up other writes. |
 | A push fails 3 times in a row | Emails you, with a hint: auth, host key or network. |
 | An upload is over `max_file_size` (100 MiB) | Returns `413`. |
-| Uncommitted changes at startup | Commits them, or once a rebase or merge in progress is finished. |
+| Uncommitted changes at startup | Commits them. If a rebase or merge is in progress, waits until it is finished. |
 | Wrong branch with `[push]` configured, or a detached HEAD | Refuses to start. |
 | Someone switches branches or checks out a commit while it runs | Treats it like a rebase: writes get `503`, commits and pushes wait until HEAD is back on the branch. |
 | A `.git/index.lock` | If davlog left it when it was killed mid-commit, removes it at the next start. Any other lock is a person's git command, however old (`git commit -a` holds it while the editor is open): writes get `503` and you get an alert. If no git command is running, remove it by hand. |
@@ -243,6 +243,7 @@ Alerts go out once, then at most once per `notify.rate_limit` (24 hours) while t
 - Default `per_request`: each write is committed as it finishes, and the response waits for the commit.
 - Writes that arrive during a commit are committed together.
 - `debounce` waits for a quiet period; `interval` commits on a timer.
+- On shutdown davlog commits anything still pending, but does not push. With `[push]` configured, those commits reach the remote on the first push after the next start.
 
 ## Performance
 
@@ -304,7 +305,7 @@ HTTPS remotes use `token_file`. Secrets can also come from `DAVLOG_PASSWORD`, `D
 - **`.git` is hidden**, along with names that act as `.git` elsewhere (`.GIT`, `GIT~1`, `.git::$INDEX_ALLOCATION`). Symlinks are never followed.
 - **No destructive git operations.** Nothing rewrites history, force-pushes or prunes, so stolen credentials can delete current files but not what's committed.
 - **Limits** on file size, free disk, repository size (`507`), connections, slow headers and stalled uploads. `Depth: infinity` is refused. See `config.example.toml`.
-- **Stored files can't take over the origin.** Responses carry `nosniff`, and HTML, SVG and XML are served with `Content-Security-Policy: sandbox`.
+- **Stored files can't take over the origin.** Responses carry `nosniff`, and everything except PDFs, images other than SVG, audio, video and plain text is served with `Content-Security-Policy: sandbox`.
 - **Secrets stay out of logs** and the health endpoints.
 
 ### What to do yourself

@@ -2,15 +2,15 @@
 //! atomically through temp files inside `.git`, an upload size limit, symlinks never
 //! followed, and every mutation reported to a `ChangeSink`.
 //!
-//! Contract with `dav-server` 0.11 (verified by tests/davfs.rs): a PUT calls
+//! Contract with `dav-server` 0.12 (verified by tests/davfs.rs): a PUT calls
 //! `DavFile::flush` once after the last body chunk, and a recursive DELETE or COPY
 //! calls the filesystem once per child. So `flush` is the commit point for an upload,
 //! and a request can record many changes. LOCK on a missing path opens a file for
 //! writing and drops it without flushing, so no empty "lock-null" file is created.
 
 use std::fmt;
-use std::io::SeekFrom;
-use std::path::PathBuf;
+use std::io::{self, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,7 +28,32 @@ use crate::change::{Change, ChangeSink, Op};
 
 #[cfg(test)]
 mod tests {
-    use super::is_dotgit_alias;
+    use super::{is_dotgit_alias, open_beneath};
+
+    #[test]
+    fn open_beneath_follows_no_symlink_anywhere_on_the_way() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "top secret").unwrap();
+        std::fs::create_dir(root.path().join("d")).unwrap();
+        std::fs::write(root.path().join("d/ok.md"), "fine").unwrap();
+        // what a symlink swapped in after `resolve` looked would be
+        std::os::unix::fs::symlink(outside.path(), root.path().join("dirlink")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.path().join("d/link"))
+            .unwrap();
+
+        let read =
+            |rel: &str| open_beneath(root.path(), rel).map(|f| std::io::read_to_string(f).unwrap());
+        assert_eq!(read("d/ok.md").unwrap(), "fine");
+        for rel in ["dirlink/secret", "d/link", "../secret", "d/../../secret"] {
+            let err = read(rel).expect_err(rel);
+            assert_ne!(err.kind(), std::io::ErrorKind::Other, "{rel}: {err}");
+        }
+        assert_eq!(
+            read("d/link").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn aliases_are_recognised_and_ordinary_names_are_not() {
@@ -93,6 +118,29 @@ pub fn is_dotgit_alias(name: &str) -> bool {
     trimmed == ".git" || trimmed == "git~1"
 }
 
+/// True if the folder `dir` holds, at any depth, an entry that WebDAV never shows: a
+/// symlink or a `.git` lookalike. Neither can be made over WebDAV, but a person can put one
+/// there. Symlinks are not followed.
+pub fn holds_hidden_entries(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if is_dotgit_alias(&entry.file_name().to_string_lossy()) {
+                return true;
+            }
+            match entry.file_type() {
+                Ok(t) if t.is_symlink() => return true,
+                Ok(t) if t.is_dir() => stack.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 impl GitFs {
     /// `root` must be a git working tree (its `.git` directory holds upload temp files).
     /// Leftover temp files from a crash are removed.
@@ -113,20 +161,15 @@ impl GitFs {
 
     /// Repo-relative path with `/` separators ("" for the root). Rejects `.git` components.
     fn rel(&self, path: &DavPath, write: bool) -> FsResult<String> {
-        let denied = if write {
-            FsError::Forbidden
-        } else {
-            FsError::NotFound
-        };
         let Ok(text) = std::str::from_utf8(path.as_bytes()) else {
-            return Err(denied);
+            return Err(denied(write));
         };
         let mut parts = Vec::new();
         for component in text.split('/') {
             match component {
                 "" | "." => {}
                 ".." => return Err(FsError::Forbidden),
-                c if is_dotgit_alias(c) => return Err(denied),
+                c if is_dotgit_alias(c) => return Err(denied(write)),
                 c => parts.push(c),
             }
         }
@@ -139,19 +182,112 @@ impl GitFs {
         for component in rel.split('/').filter(|c| !c.is_empty()) {
             current.push(component);
             match tokio::fs::symlink_metadata(&current).await {
-                Ok(md) if md.file_type().is_symlink() => {
-                    return Err(if write {
-                        FsError::Forbidden
-                    } else {
-                        FsError::NotFound
-                    });
-                }
+                Ok(md) if md.file_type().is_symlink() => return Err(denied(write)),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err(&e)),
             }
         }
         Ok(current)
+    }
+
+    /// Open an existing file for reading.
+    async fn open_read(&self, rel: String) -> FsResult<Box<dyn DavFile>> {
+        let root = self.root.clone();
+        let file = blocking(move || open_beneath(&root, &rel))
+            .await
+            .map_err(|e| io_err(&e))?;
+        let file = tokio::fs::File::from_std(file);
+        let md = file.metadata().await.map_err(|e| io_err(&e))?;
+        if md.is_dir() {
+            return Err(FsError::Forbidden);
+        }
+        Ok(Box::new(ReadFile { file }) as Box<dyn DavFile>)
+    }
+
+    /// Start an upload to `target`: a temp file that `flush` renames into place, holding a
+    /// copy of the current content unless the upload truncates.
+    async fn open_write(
+        &self,
+        rel: String,
+        target: PathBuf,
+        options: OpenOptions,
+    ) -> FsResult<Box<dyn DavFile>> {
+        if rel.is_empty() {
+            return Err(FsError::Forbidden);
+        }
+        check_new_name(&rel)?;
+        if let (Some(max), Some(size)) = (self.max_file_size, options.size)
+            && size > max
+        {
+            return Err(FsError::TooLarge);
+        }
+        let exists = match tokio::fs::symlink_metadata(&target).await {
+            Ok(md) if md.is_dir() => return Err(FsError::Forbidden),
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io_err(&e)),
+        };
+        if exists && options.create_new {
+            return Err(FsError::Exists);
+        }
+        if !exists && !options.create {
+            return Err(FsError::NotFound);
+        }
+        let parent_ok = match target.parent() {
+            Some(parent) => tokio::fs::metadata(parent)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
+            None => false,
+        };
+        if !parent_ok {
+            return Err(FsError::NotFound);
+        }
+
+        let temp = self.new_temp_path().await?;
+        let mut copied = 0;
+        if exists && !options.truncate {
+            let (root, from, to) = (self.root.clone(), rel.clone(), temp.clone());
+            copied = match blocking(move || copy_beneath(&root, &from, &to, false)).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(io_err(&e));
+                }
+            };
+        }
+        let file = match tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .append(options.append)
+            .open(&temp)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(io_err(&e));
+            }
+        };
+        Ok(Box::new(WriteFile {
+            file: Some(file),
+            temp,
+            target,
+            rel,
+            sink: self.sink.clone(),
+            max: self.max_file_size,
+            expected: options.size,
+            written: 0,
+            // An append (a SabreDAV PATCH with `X-Update-Range: append`) starts at the end
+            // of the copied content and stays there, like `O_APPEND`.
+            pos: if options.append { copied } else { 0 },
+            append: options.append,
+            create_only: options.create_new,
+            committed: false,
+        }) as Box<dyn DavFile>)
     }
 
     async fn new_temp_path(&self) -> FsResult<PathBuf> {
@@ -181,6 +317,16 @@ async fn detached<T: Send + 'static>(
     }
 }
 
+/// The error for a path a client may not use: a write is refused, while a read finds
+/// nothing there, so hidden entries (`.git`, symlinks) do not give away that they exist.
+fn denied(write: bool) -> FsError {
+    if write {
+        FsError::Forbidden
+    } else {
+        FsError::NotFound
+    }
+}
+
 fn io_err(e: &std::io::Error) -> FsError {
     use std::io::ErrorKind::*;
     match e.kind() {
@@ -194,19 +340,125 @@ fn io_err(e: &std::io::Error) -> FsError {
     }
 }
 
+/// Refuse to create a name that holds a control character or a backslash. CR and LF would
+/// go raw into commit messages and the log, where they could forge lines that tools such as
+/// fail2ban read, and a backslash makes a path that breaks clones on Windows. Only checked
+/// for names being created, so a file made out of band can still be deleted or renamed.
+fn check_new_name(rel: &str) -> FsResult<()> {
+    if rel.chars().any(|c| c.is_ascii_control() || c == '\\') {
+        return Err(FsError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Open the file at `rel` below `root` for reading, following no symlink anywhere on the
+/// way (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`). `resolve` checks for
+/// symlinks first, but by name: one planted between that check and the open would
+/// otherwise be followed. A symlink reads as not found, as it does in `resolve`.
+fn open_beneath(root: &Path, rel: &str) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+
+    let dir = std::fs::File::open(root)?;
+    let path = if rel.is_empty() { "." } else { rel };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+    let mut attempts = 0;
+    let opened = loop {
+        match rustix::fs::openat2(&dir, path, flags, Mode::empty(), resolve) {
+            // the kernel saw a rename or mount during the lookup and asks for a retry
+            Err(Errno::AGAIN) if attempts < 8 => attempts += 1,
+            // kernels before 5.6, or a seccomp profile that does not know the call: at least
+            // the last component is not followed
+            Err(Errno::NOSYS | Errno::PERM) => {
+                break rustix::fs::openat(&dir, path, flags, Mode::empty());
+            }
+            other => break other,
+        }
+    };
+    match opened {
+        Ok(fd) => Ok(std::fs::File::from(fd)),
+        Err(Errno::LOOP | Errno::XDEV) => Err(io::ErrorKind::NotFound.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Copy the file at `rel` below `root` into the new file `dest`, opening the source the
+/// way `open_beneath` does. With `durable`, `dest` also gets the source's permissions and
+/// is flushed to disk, ready to be renamed into place.
+fn copy_beneath(root: &Path, rel: &str, dest: &Path, durable: bool) -> io::Result<u64> {
+    let mut source = open_beneath(root, rel)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let copied = io::copy(&mut source, &mut out)?;
+    if durable {
+        out.set_permissions(meta.permissions())?;
+        out.sync_all()?;
+    }
+    Ok(copied)
+}
+
+/// Rename `temp` over `target`, then flush the parent folder so the rename itself survives
+/// a crash. With `no_replace` (a create-only upload, `If-None-Match: *`), fail with
+/// `AlreadyExists` instead of replacing a file that appeared after the upload began.
+fn place(temp: &Path, target: &Path, no_replace: bool) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags};
+    use rustix::io::Errno;
+
+    if no_replace {
+        match rustix::fs::renameat_with(CWD, temp, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            // a filesystem without RENAME_NOREPLACE: a hard link refuses to replace too
+            Err(Errno::INVAL | Errno::NOSYS) => {
+                std::fs::hard_link(temp, target)?;
+                let _ = std::fs::remove_file(temp);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        std::fs::rename(temp, target)?;
+    }
+    // The file is in place either way; a failed flush of the folder only weakens the
+    // guarantee after a crash, so it is not reported as a failed request.
+    if let Some(parent) = target.parent()
+        && let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all())
+    {
+        tracing::debug!(error = %e, "could not flush the folder after a rename");
+    }
+    Ok(())
+}
+
+/// Run blocking filesystem work on the blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::other("a filesystem task panicked")))
+}
+
 #[derive(Debug, Clone)]
 struct Meta {
     len: u64,
     modified: SystemTime,
     dir: bool,
+    inode: u64,
 }
 
 impl From<&std::fs::Metadata> for Meta {
     fn from(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
         Meta {
             len: md.len(),
             modified: md.modified().unwrap_or(UNIX_EPOCH),
             dir: md.is_dir(),
+            inode: md.ino(),
         }
     }
 }
@@ -229,13 +481,15 @@ impl DavMetaData for Meta {
         false
     }
 
-    /// Size plus modification time in nanoseconds. Stable until the file changes.
+    /// Size, modification time in nanoseconds and, for files, the inode. Stable until the
+    /// file changes. Every upload and copy renames a new inode into place, so two
+    /// same-size writes within one tick of a coarse clock still get different tags.
     fn etag(&self) -> Option<String> {
         let nanos = self.modified.duration_since(UNIX_EPOCH).ok()?.as_nanos();
         Some(if self.dir {
             format!("{nanos:x}")
         } else {
-            format!("{:x}-{nanos:x}", self.len)
+            format!("{:x}-{nanos:x}-{:x}", self.len, self.inode)
         })
     }
 }
@@ -269,83 +523,11 @@ impl DavFileSystem for GitFs {
                 || options.truncate;
             let rel = self.rel(path, writing)?;
             let target = self.resolve(&rel, writing).await?;
-
-            if !writing {
-                let md = tokio::fs::symlink_metadata(&target)
-                    .await
-                    .map_err(|e| io_err(&e))?;
-                if md.is_dir() {
-                    return Err(FsError::Forbidden);
-                }
-                let file = tokio::fs::File::open(&target)
-                    .await
-                    .map_err(|e| io_err(&e))?;
-                return Ok(Box::new(ReadFile { file }) as Box<dyn DavFile>);
+            if writing {
+                self.open_write(rel, target, options).await
+            } else {
+                self.open_read(rel).await
             }
-
-            if rel.is_empty() {
-                return Err(FsError::Forbidden);
-            }
-            if let (Some(max), Some(size)) = (self.max_file_size, options.size)
-                && size > max
-            {
-                return Err(FsError::TooLarge);
-            }
-            let exists = match tokio::fs::symlink_metadata(&target).await {
-                Ok(md) if md.is_dir() => return Err(FsError::Forbidden),
-                Ok(_) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(io_err(&e)),
-            };
-            if exists && options.create_new {
-                return Err(FsError::Exists);
-            }
-            if !exists && !options.create {
-                return Err(FsError::NotFound);
-            }
-            let parent_ok = match target.parent() {
-                Some(parent) => tokio::fs::metadata(parent)
-                    .await
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false),
-                None => false,
-            };
-            if !parent_ok {
-                return Err(FsError::NotFound);
-            }
-
-            let temp = self.new_temp_path().await?;
-            if exists && !options.truncate {
-                tokio::fs::copy(&target, &temp)
-                    .await
-                    .map_err(|e| io_err(&e))?;
-            }
-            let file = match tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&temp)
-                .await
-            {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    return Err(io_err(&e));
-                }
-            };
-            Ok(Box::new(WriteFile {
-                file: Some(file),
-                temp,
-                target,
-                rel,
-                sink: self.sink.clone(),
-                max: self.max_file_size,
-                expected: options.size,
-                written: 0,
-                pos: 0,
-                committed: false,
-            }) as Box<dyn DavFile>)
         }
         .boxed()
     }
@@ -411,6 +593,7 @@ impl DavFileSystem for GitFs {
             if rel.is_empty() {
                 return Err(FsError::Exists);
             }
+            check_new_name(&rel)?;
             let target = self.resolve(&rel, true).await?;
             let sink = self.sink.clone();
             detached(async move {
@@ -472,13 +655,20 @@ impl DavFileSystem for GitFs {
             if from_rel == to_rel {
                 return Ok(());
             }
+            check_new_name(&to_rel)?;
             let source = self.resolve(&from_rel, true).await?;
             let dest = self.resolve(&to_rel, true).await?;
             let sink = self.sink.clone();
             detached(async move {
-                tokio::fs::rename(&source, &dest)
-                    .await
-                    .map_err(|e| io_err(&e))?;
+                tokio::fs::rename(&source, &dest).await.map_err(|e| {
+                    // EINVAL: a folder moved into its own subtree, which is the client's
+                    // mistake, not a server failure
+                    if e.raw_os_error() == Some(libc::EINVAL) {
+                        FsError::Forbidden
+                    } else {
+                        io_err(&e)
+                    }
+                })?;
                 sink.record(Change::with_target(Op::Move, from_rel, to_rel));
                 Ok(())
             })
@@ -494,6 +684,7 @@ impl DavFileSystem for GitFs {
             if to_rel.is_empty() {
                 return Err(FsError::Forbidden);
             }
+            check_new_name(&to_rel)?;
             let source = self.resolve(&from_rel, false).await?;
             let dest = self.resolve(&to_rel, true).await?;
             let md = tokio::fs::symlink_metadata(&source)
@@ -504,11 +695,13 @@ impl DavFileSystem for GitFs {
             }
             let temp = self.new_temp_path().await?;
             let sink = self.sink.clone();
+            let root = self.root.clone();
             detached(async move {
-                let result = async {
-                    tokio::fs::copy(&source, &temp).await?;
-                    tokio::fs::rename(&temp, &dest).await
-                }
+                let (from, staged) = (from_rel.clone(), temp.clone());
+                let result = blocking(move || {
+                    copy_beneath(&root, &from, &staged, true)?;
+                    place(&staged, &dest, false)
+                })
                 .await;
                 if let Err(e) = result {
                     let _ = tokio::fs::remove_file(&temp).await;
@@ -577,6 +770,10 @@ struct WriteFile {
     expected: Option<u64>,
     written: u64,
     pos: u64,
+    /// Every write goes to the end; seeks are ignored.
+    append: bool,
+    /// `If-None-Match: *`: never replace a file that appeared since the upload began.
+    create_only: bool,
     committed: bool,
 }
 
@@ -607,8 +804,20 @@ impl WriteFile {
 
 impl Drop for WriteFile {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.temp);
+        if self.committed {
+            return;
+        }
+        let temp = std::mem::take(&mut self.temp);
+        // Removing a file can block on a slow disk: keep it off the runtime's threads.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(temp);
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(temp);
+            }
         }
     }
 }
@@ -648,6 +857,11 @@ impl DavFile for WriteFile {
 
     fn seek(&'_ mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
         async move {
+            if self.append {
+                // dav-server seeks to offset 0 before an append; writing there would
+                // overwrite the start of the file.
+                return Ok(self.pos);
+            }
             let file = self.file.as_mut().ok_or(FsError::GeneralFailure)?;
             let new = file.seek(pos).await.map_err(|e| io_err(&e))?;
             self.pos = new;
@@ -673,6 +887,7 @@ impl DavFile for WriteFile {
             file.sync_all().await.map_err(|e| io_err(&e))?;
             drop(file);
             let (temp, target, rel) = (self.temp.clone(), self.target.clone(), self.rel.clone());
+            let create_only = self.create_only;
             let sink = self.sink.clone();
             detached(async move {
                 // The temp file has default permissions. Keep the replaced file's, so an
@@ -682,7 +897,7 @@ impl DavFile for WriteFile {
                 {
                     let _ = tokio::fs::set_permissions(&temp, existing.permissions()).await;
                 }
-                tokio::fs::rename(&temp, &target)
+                blocking(move || place(&temp, &target, create_only))
                     .await
                     .map_err(|e| io_err(&e))?;
                 sink.record(Change::new(Op::Put, rel));

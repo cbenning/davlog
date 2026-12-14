@@ -131,12 +131,8 @@ async fn correct_password_put_get_roundtrip_and_server_header() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
-    assert!(
-        r.headers()["server"]
-            .to_str()
-            .unwrap()
-            .starts_with("davlog/")
-    );
+    // the product name only: a version would tell a scanner which releases to try
+    assert_eq!(r.headers()["server"], davlog::brand::NAME);
     let r = req(&c, "GET", &s.url("/a.md")).send().await.unwrap();
     assert_eq!(r.text().await.unwrap(), "hello");
 }
@@ -273,6 +269,11 @@ async fn foreign_rebase_state_blocks_writes_with_503_but_reads_work() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{method}");
         assert!(r.headers().contains_key("retry-after"), "{method}");
+        assert_eq!(
+            r.headers()["content-type"],
+            "text/plain; charset=utf-8",
+            "{method}"
+        );
     }
     assert!(s.dir.path().join("a.md").exists());
     for (method, path, depth) in [
@@ -319,6 +320,142 @@ async fn recursive_delete_response_waits_until_all_children_are_committed() {
         "deletes committed before the response"
     );
     assert!(!s.dir.path().join("d").exists());
+}
+
+/// A tree of `/top.md`, `/d/x.md` and `/d/y.md`, all committed.
+async fn start_with_tree() -> (Running, reqwest::Client) {
+    let s = start("").await;
+    let c = client();
+    req(&c, "MKCOL", &s.url("/d/")).send().await.unwrap();
+    for path in ["/top.md", "/d/x.md", "/d/y.md"] {
+        let r = req(&c, "PUT", &s.url(path)).body("x").send().await.unwrap();
+        assert!(r.status().is_success(), "PUT {path}: {}", r.status());
+    }
+    assert_eq!(head_paths(&s.repo), ["d/x.md", "d/y.md", "top.md"]);
+    (s, c)
+}
+
+fn assert_tree_untouched(s: &Running, what: &str) {
+    for path in ["top.md", "d/x.md", "d/y.md"] {
+        assert!(
+            s.dir.path().join(path).exists(),
+            "{what}: {path} was removed"
+        );
+    }
+    assert_eq!(
+        head_paths(&s.repo),
+        ["d/x.md", "d/y.md", "top.md"],
+        "{what}: a commit removed files"
+    );
+}
+
+#[tokio::test]
+async fn delete_of_the_root_is_refused_and_removes_nothing() {
+    let (s, c) = start_with_tree().await;
+    for path in ["/", "//", "/./", "/d/.."] {
+        let r = req(&c, "DELETE", &s.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "DELETE {path}");
+        assert_tree_untouched(&s, &format!("DELETE {path}"));
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_onto_the_root_is_refused_and_removes_nothing() {
+    let (s, c) = start_with_tree().await;
+    let absolute = s.url("/");
+    let host_only = s.url("");
+    for method in ["COPY", "MOVE"] {
+        for dest in [absolute.as_str(), host_only.as_str(), "/", "/./", "/d/.."] {
+            let r = req(&c, method, &s.url("/top.md"))
+                .header("destination", dest)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} /top.md -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} /top.md -> {dest}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_onto_an_ancestor_of_the_source_is_refused() {
+    let (s, c) = start_with_tree().await;
+    for method in ["COPY", "MOVE"] {
+        for dest in ["/d", "/d/", "/d/x.md/.."] {
+            let r = req(&c, method, &s.url("/d/x.md"))
+                .header("destination", s.url(dest))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} /d/x.md -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} /d/x.md -> {dest}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_or_move_of_a_folder_into_itself_is_refused() {
+    let (s, c) = start_with_tree().await;
+    for method in ["COPY", "MOVE"] {
+        for (src, dest) in [("/d/", "/d/"), ("/d", "/d/"), ("/d/", "/d/sub/")] {
+            let r = req(&c, method, &s.url(src))
+                .header("destination", s.url(dest))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {src} -> {dest}"
+            );
+            assert_tree_untouched(&s, &format!("{method} {src} -> {dest}"));
+            assert!(
+                !s.dir.path().join("d/sub").exists(),
+                "{method} {src} -> {dest}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn copy_and_move_to_a_sibling_still_work_and_may_overwrite() {
+    let (s, c) = start_with_tree().await;
+    let r = req(&c, "COPY", &s.url("/d/x.md"))
+        .header("destination", s.url("/d/y.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::NO_CONTENT,
+        "COPY over an existing file"
+    );
+    let r = req(&c, "MOVE", &s.url("/top.md"))
+        .header("destination", s.url("/d/top.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "MOVE to a new name");
+    let r = req(&c, "COPY", &s.url("/d/"))
+        .header("destination", s.url("/e/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "COPY of a folder");
+    assert_eq!(
+        head_paths(&s.repo),
+        [
+            "d/top.md", "d/x.md", "d/y.md", "e/top.md", "e/x.md", "e/y.md"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -596,8 +733,7 @@ async fn an_upload_that_stalls_is_cut_off_and_leaves_nothing() {
         "a stalled upload must be cut off"
     );
     assert!(!s.dir.path().join("stalled.md").exists());
-    let tmp = s.dir.path().join(".git/davlog-tmp");
-    assert_eq!(std::fs::read_dir(tmp).map(|d| d.count()).unwrap_or(0), 0);
+    assert_eq!(temp_files_left(&s).await, 0);
     assert!(head_paths(&s.repo).is_empty());
 }
 
@@ -757,7 +893,20 @@ async fn stored_files_are_served_with_nosniff() {
 #[tokio::test]
 async fn active_content_types_get_a_sandbox_csp() {
     let s = start("").await;
-    for path in ["/page.html", "/page.xhtml", "/image.svg", "/data.xml"] {
+    for path in [
+        "/page.html",
+        "/page.xhtml",
+        "/image.svg",
+        "/data.xml",
+        // browsers render every *+xml type as a document that can run script
+        "/feed.atom",
+        "/feed.rss",
+        "/style.xslt",
+        // and anything else that is not on the short list of inert types
+        "/note.md",
+        "/data.json",
+        "/unknown.zzz",
+    ] {
         req(&client(), "PUT", &s.url(path))
             .body("<x/>")
             .send()
@@ -774,9 +923,16 @@ async fn active_content_types_get_a_sandbox_csp() {
 }
 
 #[tokio::test]
-async fn ordinary_content_gets_no_csp_so_pdfs_and_images_keep_working_in_a_browser() {
+async fn inert_content_gets_no_csp_so_pdfs_and_images_keep_working_in_a_browser() {
     let s = start("").await;
-    for path in ["/note.md", "/photo.png", "/paper.pdf", "/data.json"] {
+    for path in [
+        "/photo.png",
+        "/photo.jpg",
+        "/paper.pdf",
+        "/notes.txt",
+        "/song.mp3",
+        "/clip.mp4",
+    ] {
         req(&client(), "PUT", &s.url(path))
             .body("x")
             .send()
@@ -956,4 +1112,377 @@ async fn healthz_now_also_shows_the_failure_flags() {
         .unwrap();
     assert_eq!(json["commit_failing"], false);
     assert_eq!(json["push_failing"], false);
+}
+
+// ---- HTTP layer details ----
+
+#[tokio::test]
+async fn a_raw_non_ascii_byte_after_a_percent_sign_gets_an_answer() {
+    let s = start("").await;
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let mut request = b"GET /%a".to_vec();
+    request.extend_from_slice("\u{e9}".as_bytes());
+    request.extend_from_slice(
+        format!(
+            " HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            basic()
+        )
+        .as_bytes(),
+    );
+    stream.write_all(&request).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.starts_with(b"HTTP/1.1 "),
+        "the connection ended without an answer: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+#[tokio::test]
+async fn error_bodies_say_they_are_plain_text() {
+    let s = start("[limits]\nmax_file_size = \"10\"\n").await;
+    let c = client();
+    let unauthenticated = c.get(s.url("/")).send().await.unwrap();
+    let too_large = req(&c, "PUT", &s.url("/big.bin"))
+        .body(vec![0u8; 11])
+        .send()
+        .await
+        .unwrap();
+    let bad_path = req(&c, "GET", &s.url("/%ff")).send().await.unwrap();
+    for (r, status) in [
+        (unauthenticated, StatusCode::UNAUTHORIZED),
+        (too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        (bad_path, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(r.status(), status);
+        assert_eq!(
+            r.headers()["content-type"],
+            "text/plain; charset=utf-8",
+            "{status}"
+        );
+    }
+    let full = start("[limits]\nmin_free_space = \"999TiB\"\n").await;
+    let r = req(&c, "PUT", &full.url("/a.md"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 507);
+    assert_eq!(r.headers()["content-type"], "text/plain; charset=utf-8");
+}
+
+#[tokio::test]
+async fn a_rebase_that_starts_during_an_upload_gives_503_and_the_change_is_kept() {
+    let s = start("").await;
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let head = format!(
+        "PUT /late.md HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+        basic()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // by now the request is past the write gate and waiting for the rest of its body
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rebase = s.dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    stream.write_all(b"def").await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 503"), "{text}");
+    assert!(text.contains("retry-after:"), "{text}");
+
+    // the file was saved, and it is committed once the person is done
+    std::fs::remove_dir(&rebase).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while head_paths(&s.repo).is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(head_paths(&s.repo), ["late.md"]);
+}
+
+// ---- uploads whose body does not match the length they declared ----
+
+/// Send `head` (request line and headers, without the blank line) and a chunked body made
+/// of `chunks`, and return the status line's code.
+async fn chunked_put(s: &Running, head: &str, chunks: &[&[u8]]) -> u16 {
+    let mut stream = TcpStream::connect(s.addr).await.unwrap();
+    let mut request = format!(
+        "{head}\r\nHost: x\r\nAuthorization: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        basic()
+    )
+    .into_bytes();
+    for chunk in chunks {
+        request.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        request.extend_from_slice(chunk);
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    stream.write_all(&request).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    text.split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line: {text:?}"))
+}
+
+/// `/a.md` holding "original", committed.
+async fn start_with_a_file() -> Running {
+    let s = start("").await;
+    let r = req(&client(), "PUT", &s.url("/a.md"))
+        .body("original")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    s
+}
+
+fn assert_unchanged(s: &Running, what: &str) {
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"original",
+        "{what}: the file was replaced"
+    );
+    assert_eq!(head_paths(&s.repo), ["a.md"], "{what}");
+    assert_eq!(
+        commit_count(&s.repo),
+        1,
+        "{what}: the refused upload was committed"
+    );
+}
+
+#[tokio::test]
+async fn a_ranged_put_without_a_length_is_refused_and_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nContent-Range: bytes 0-99/*",
+        &[b"0123456789"],
+    )
+    .await;
+    assert!((400..500).contains(&code), "{code}");
+    assert_unchanged(&s, "Content-Range without a length");
+    assert_eq!(temp_files_left(&s).await, 0);
+}
+
+#[tokio::test]
+async fn a_body_longer_than_x_expected_entity_length_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"0123456789", b"!"],
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_unchanged(&s, "one byte too many");
+    assert_eq!(temp_files_left(&s).await, 0);
+}
+
+#[tokio::test]
+async fn a_body_shorter_than_x_expected_entity_length_changes_nothing() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"01234"],
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_unchanged(&s, "five bytes short");
+    assert_eq!(temp_files_left(&s).await, 0);
+}
+
+#[tokio::test]
+async fn a_chunked_upload_with_a_matching_x_expected_entity_length_works() {
+    let s = start_with_a_file().await;
+    let code = chunked_put(
+        &s,
+        "PUT /a.md HTTP/1.1\r\nX-Expected-Entity-Length: 10",
+        &[b"01234", b"56789"],
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"0123456789"
+    );
+    assert_eq!(commit_count(&s.repo), 2);
+}
+
+#[tokio::test]
+async fn a_ranged_put_with_a_content_length_still_works() {
+    let s = start_with_a_file().await;
+    let r = req(&client(), "PUT", &s.url("/a.md"))
+        .header("content-range", "bytes 0-1/8")
+        .body("OR")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(
+        std::fs::read(s.dir.path().join("a.md")).unwrap(),
+        b"ORiginal"
+    );
+}
+
+/// Temp files left in `.git/davlog-tmp`, after giving the blocking pool a moment to remove
+/// an abandoned upload's.
+async fn temp_files_left(s: &Running) -> usize {
+    let count = || {
+        std::fs::read_dir(s.dir.path().join(".git/davlog-tmp"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    for _ in 0..200 {
+        if count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    count()
+}
+
+// ---- filesystem edge cases that need the whole server ----
+
+#[tokio::test]
+async fn two_create_only_uploads_racing_give_one_file_and_one_412() {
+    let s = start("").await;
+    let head = format!(
+        "PUT /new.md HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nIf-None-Match: *\r\nContent-Length: 6\r\nConnection: close\r\n\r\n",
+        basic()
+    );
+    let mut first = TcpStream::connect(s.addr).await.unwrap();
+    let mut second = TcpStream::connect(s.addr).await.unwrap();
+    first
+        .write_all(format!("{head}fir").as_bytes())
+        .await
+        .unwrap();
+    second
+        .write_all(format!("{head}sec").as_bytes())
+        .await
+        .unwrap();
+    // both have opened the file, which did not exist yet
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answer = |mut stream: TcpStream| async move {
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    };
+    first.write_all(b"st!").await.unwrap();
+    let first = answer(first).await;
+    second.write_all(b"ond").await.unwrap();
+    let second = answer(second).await;
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+    assert!(second.starts_with("HTTP/1.1 412"), "{second}");
+    assert_eq!(
+        std::fs::read(s.dir.path().join("new.md")).unwrap(),
+        b"first!"
+    );
+    assert_eq!(commit_count(&s.repo), 1);
+}
+
+/// `/d/a.md` and `/d/b.md`, committed, plus an entry WebDAV does not show, made out of band.
+async fn start_with_a_hidden_entry(hidden: &str) -> (Running, reqwest::Client) {
+    let s = start("").await;
+    let c = client();
+    req(&c, "MKCOL", &s.url("/d/")).send().await.unwrap();
+    for path in ["/d/a.md", "/d/b.md", "/keep.md"] {
+        let r = req(&c, "PUT", &s.url(path)).body("x").send().await.unwrap();
+        assert!(r.status().is_success());
+    }
+    match hidden {
+        "symlink" => std::os::unix::fs::symlink("/etc", s.dir.path().join("d/link")).unwrap(),
+        alias => {
+            std::fs::create_dir_all(s.dir.path().join("d").join(alias)).unwrap();
+            std::fs::write(s.dir.path().join("d").join(alias).join("config"), "x").unwrap();
+        }
+    }
+    (s, c)
+}
+
+#[tokio::test]
+async fn a_folder_holding_entries_webdav_hides_is_not_half_deleted() {
+    for hidden in ["symlink", ".GIT", "sub/GIT~1"] {
+        let (s, c) = start_with_a_hidden_entry(hidden).await;
+        let r = req(&c, "DELETE", &s.url("/d/")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{hidden}");
+        for (method, src) in [("COPY", "/keep.md"), ("MOVE", "/keep.md")] {
+            let r = req(&c, method, &s.url(src))
+                .header("destination", s.url("/d/"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{hidden}: {method} onto /d/"
+            );
+        }
+        assert!(s.dir.path().join("d/a.md").exists(), "{hidden}");
+        assert!(s.dir.path().join("keep.md").exists(), "{hidden}");
+        assert_eq!(
+            head_paths(&s.repo),
+            ["d/a.md", "d/b.md", "keep.md"],
+            "{hidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_folder_without_hidden_entries_is_still_deleted() {
+    let (s, c) = start_with_a_hidden_entry("symlink").await;
+    std::fs::remove_file(s.dir.path().join("d/link")).unwrap();
+    let r = req(&c, "DELETE", &s.url("/d/")).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(head_paths(&s.repo), ["keep.md"]);
+}
+
+#[tokio::test]
+async fn a_repository_whose_dot_git_is_a_file_is_refused_at_startup() {
+    let (dir, _) = temp_repo("main");
+    let gitdir = tempfile::tempdir().unwrap();
+    let moved = gitdir.path().join("repo.git");
+    std::fs::rename(dir.path().join(".git"), &moved).unwrap();
+    std::fs::write(
+        dir.path().join(".git"),
+        format!("gitdir: {}\n", moved.display()),
+    )
+    .unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    let toml = format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\nrepo_path = \"{}\"\n[auth]\nusername = \"notes\"\n",
+        dir.path().display()
+    );
+    let cfg = Config::parse(&toml, &|k: &str| {
+        (k == "DAVLOG_PASSWORD").then(|| "pw".to_string())
+    })
+    .unwrap();
+    let status = Arc::new(Status::new());
+    let committer = Committer::spawn(
+        repo.clone(),
+        cfg.commit.clone(),
+        status.clone(),
+        RecordingSink::new(),
+    );
+    let err = match Server::bind(&cfg, repo, committer, status).await {
+        Ok(_) => panic!("a .git file was accepted"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains(".git"), "{err}");
 }

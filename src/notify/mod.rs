@@ -239,8 +239,8 @@ impl AlertSink for Dispatcher {
 
 impl Dispatcher {
     /// Wait until every event queued so far has been delivered, failed or timed out.
-    /// Call before exiting so a last alert is not lost.
-    /// All notifiers are waited for side by side, for at most `DRAIN_TIMEOUT` in total.
+    /// Call before exiting so a last alert is not lost. All notifiers are waited for side
+    /// by side, for at most `DRAIN_TIMEOUT` in total.
     pub async fn drain(&self) {
         let waits: Vec<_> = self
             .workers
