@@ -207,7 +207,8 @@ impl Repo {
             };
         }
         // keep the remote-tracking ref in step, as `git push` does
-        let _ = repo.reference(&tracking_ref(cfg), local, true, "davlog: push");
+        let reflog = format!("{}: push", crate::brand::NAME);
+        let _ = repo.reference(&tracking_ref(cfg), local, true, &reflog);
         Ok(PushResult::Pushed(new_commits))
     }
 

@@ -11,13 +11,26 @@
 //! for it. Objects written while it runs are not in its snapshot and are left alone.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use git2::{Odb, Oid, Repository};
 use tracing::{info, warn};
 
 use super::Repo;
-use crate::brand::TMP_DIR_NAME;
+use crate::brand::{self, TMP_DIR_NAME};
+
+/// The program to run as the repack worker instead of this one. Only tests set it, because
+/// a test's own executable is not the server program.
+static WORKER_PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+
+/// For tests: run `program` as the repack worker. Set once per process; later calls are
+/// ignored. A function rather than an environment variable, so that nothing outside the
+/// process can choose what the server runs.
+#[doc(hidden)]
+pub fn set_worker_program_for_tests(program: impl Into<PathBuf>) {
+    let _ = WORKER_PROGRAM.set(program.into());
+}
 
 /// When to repack. A run happens if either limit is exceeded.
 #[derive(Debug, Clone, Copy)]
@@ -67,11 +80,10 @@ impl Repo {
     /// process, running out of memory fails only the repack; the memory also goes back to
     /// the operating system when the child exits.
     pub fn maintain_isolated(&self, limits: &MaintenanceLimits) -> Result<MaintenanceReport> {
-        // DAVLOG_WORKER_EXE names another program to run, which tests use because their
-        // own executable is not davlog.
-        let exe = match std::env::var_os(format!("{}_WORKER_EXE", crate::brand::ENV_PREFIX)) {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe().context("find the davlog program to run the repack")?,
+        let exe = match WORKER_PROGRAM.get() {
+            Some(program) => program.clone(),
+            None => std::env::current_exe()
+                .with_context(|| format!("find the {} program to run the repack", brand::NAME))?,
         };
         self.maintain_with_worker(&exe, limits)
     }

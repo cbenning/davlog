@@ -14,8 +14,11 @@ mod remote;
 use anyhow::{Context, Result};
 
 use git2::{ConfigLevel, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature};
-pub use maintenance::{MaintenanceLimits, MaintenanceReport, run_maintenance_worker};
+pub use maintenance::{
+    MaintenanceLimits, MaintenanceReport, run_maintenance_worker, set_worker_program_for_tests,
+};
 pub use remote::{Divergence, PushError, PushResult, remote_has_branch};
+use tracing::warn;
 
 /// Hand memory that libgit2 has freed back to the operating system. Repacking and pushing
 /// run on worker threads whose allocator arenas otherwise keep what they freed, so the
@@ -27,7 +30,6 @@ pub fn release_free_memory() {
         libc::malloc_trim(0);
     }
 }
-use tracing::warn;
 
 use crate::config::GitConfig;
 
@@ -302,17 +304,18 @@ impl Repo {
         author: &Signature<'_>,
     ) -> Result<Option<Oid>> {
         self.write_index(index)?;
+        let tree_id = index.write_tree()?;
         let parent = match repo.head() {
             Ok(head) => Some(head.peel_to_commit()?),
             Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
             Err(e) => return Err(e.into()),
         };
         match &parent {
-            Some(p) if p.tree_id() == index.write_tree()? => return Ok(None),
+            Some(p) if p.tree_id() == tree_id => return Ok(None),
             None if index.is_empty() => return Ok(None),
             _ => {}
         }
-        let tree = repo.find_tree(index.write_tree()?)?;
+        let tree = repo.find_tree(tree_id)?;
         let parents: Vec<&git2::Commit> = parent.iter().collect();
         let oid = repo.commit(Some("HEAD"), author, author, message, &tree, &parents)?;
         Ok(Some(oid))
