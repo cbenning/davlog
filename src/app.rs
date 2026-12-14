@@ -175,23 +175,36 @@ pub async fn start(
     let alerts: Arc<dyn AlertSink> = dispatcher.clone();
     let status = Arc::new(Status::new());
 
-    if let Some(push) = &cfg.push {
-        let head = repo.head_branch()?;
-        if head.as_deref() != Some(push.branch.as_str()) {
-            let message = format!(
-                "HEAD is on {} but [push].branch is {}; refusing to start so commits do not land on the wrong branch",
-                head.as_deref().unwrap_or("(detached)"),
-                push.branch
-            );
-            alerts.alert(Event::new(
-                EventKind::RepoBadState,
-                Severity::Error,
-                "repository is on the wrong branch",
-                message.clone(),
-            ));
-            dispatcher.drain().await;
-            return Err(AppError::Other(anyhow!(message)));
-        }
+    // Commits go to the branch HEAD points at, so it must be the right one: the pushed
+    // branch with [push], and without it whatever branch HEAD is on now. A detached HEAD
+    // is refused in both cases, because nothing would keep the commits made on it.
+    let head = repo.head_branch()?;
+    let problem = match (&cfg.push, &head) {
+        (Some(push), _) if head.as_deref() != Some(push.branch.as_str()) => Some(format!(
+            "HEAD is on {} but [push].branch is {}; refusing to start so commits do not land on the wrong branch",
+            head.as_deref().unwrap_or("(detached)"),
+            push.branch
+        )),
+        (None, None) => Some(
+            "HEAD is detached (not on a branch); refusing to start so commits are not made where no branch keeps them. Switch to a branch (git switch <branch>) and start again"
+                .to_string(),
+        ),
+        _ => None,
+    };
+    if let Some(message) = problem {
+        alerts.alert(Event::new(
+            EventKind::RepoBadState,
+            Severity::Error,
+            "repository is on the wrong branch",
+            message.clone(),
+        ));
+        dispatcher.drain().await;
+        return Err(AppError::Other(anyhow!(message)));
+    }
+    // From here on, HEAD moving to another branch or commit pauses commits, pushes and
+    // writes, like a rebase does.
+    if let Some(branch) = &head {
+        repo.require_head_on(branch);
     }
 
     // /healthz shows when the last commit was made, also across a restart
@@ -329,16 +342,34 @@ async fn monitor_git_state(
                 }
                 if held {
                     // every tick: the rate limit makes it one alert and a reminder per period
-                    alerts.alert(Event::new(
-                        EventKind::ForeignGitState,
-                        Severity::Warning,
-                        "a person has rebase or merge state in the repository",
-                        "While it lasts, commits and pushes are skipped and changes over WebDAV return 503. It clears when the rebase or merge is finished or aborted. If nothing is running, a crashed git command may have left a stale .git/index.lock or rebase directory; remove it.",
-                    ));
+                    alerts.alert(foreign_state_alert(now, repo.required_branch()));
                 }
             }
             _ = &mut stopped => break,
         }
+    }
+}
+
+fn foreign_state_alert(state: ForeignState, branch: Option<&str>) -> Event {
+    const WHILE: &str =
+        "While it lasts, commits and pushes are skipped and changes over WebDAV return 503.";
+    match (state, branch) {
+        (ForeignState::WrongBranch, Some(branch)) => Event::new(
+            EventKind::ForeignGitState,
+            Severity::Warning,
+            format!("HEAD is no longer on {branch}"),
+            format!(
+                "Someone switched the repository to another branch or commit. {WHILE} It clears when HEAD is back on {branch} (git switch {branch})."
+            ),
+        ),
+        _ => Event::new(
+            EventKind::ForeignGitState,
+            Severity::Warning,
+            "a person has rebase or merge state in the repository",
+            format!(
+                "{WHILE} It clears when the rebase or merge is finished or aborted. If nothing is running, a crashed git command may have left a stale .git/index.lock or rebase directory; remove it."
+            ),
+        ),
     }
 }
 

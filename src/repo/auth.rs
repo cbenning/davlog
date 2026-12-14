@@ -10,6 +10,10 @@ use tracing::warn;
 use crate::config::PushAuth;
 
 /// Hostname without brackets or port: `[h]:22`, `h:22` and `h` all give `h`.
+///
+/// The port is dropped on purpose: libgit2 passes the certificate callback only the host
+/// name, so an entry for `[h]:2222` also vouches for `h` on port 22, and the other way
+/// round. The key itself must still match.
 fn bare_host(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest);
@@ -108,6 +112,10 @@ pub fn credentials_callback(
 /// Host-key check for SSH remotes. Other transports use libgit2's own validation.
 /// On rejection the reason is stored in `rejected`, because libgit2 reports only a
 /// generic error for a failed callback.
+///
+/// An SSH host key is only ever checked against the configured `known_hosts`. Without one
+/// it is refused: passing it through would let libgit2 consult the home directory's
+/// `~/.ssh/known_hosts`, which the server must not depend on.
 pub fn certificate_callback<'a>(
     auth: &PushAuth,
     rejected: &'a std::cell::RefCell<Option<String>>,
@@ -117,31 +125,44 @@ pub fn certificate_callback<'a>(
         _ => None,
     };
     move |cert, host| {
-        let (Some(path), Some(hostkey)) = (&known_hosts, cert.as_hostkey()) else {
+        let Some(hostkey) = cert.as_hostkey() else {
             return Ok(CertificateCheckStatus::CertificatePassthrough);
         };
-        let fail = |msg: String| {
-            *rejected.borrow_mut() = Some(msg.clone());
-            Err(Error::new(ErrorCode::Certificate, ErrorClass::Ssh, msg))
-        };
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) => return fail(format!("cannot read known_hosts {}: {e}", path.display())),
-        };
-        if has_hashed_entries(&text) {
-            warn!("known_hosts contains hashed entries, which are not supported and are ignored");
+        match check_ssh_host_key(known_hosts.as_deref(), host, hostkey.hash_sha256()) {
+            Ok(()) => Ok(CertificateCheckStatus::CertificateOk),
+            Err(msg) => {
+                *rejected.borrow_mut() = Some(msg.clone());
+                Err(Error::new(ErrorCode::Certificate, ErrorClass::Ssh, msg))
+            }
         }
-        let Some(sha256) = hostkey.hash_sha256() else {
-            return fail("the server did not provide a SHA-256 host key hash".to_string());
-        };
-        if host_key_matches(&text, host, sha256) {
-            Ok(CertificateCheckStatus::CertificateOk)
-        } else {
-            fail(format!(
-                "host key for {host} is not in {} or has changed",
-                path.display()
-            ))
-        }
+    }
+}
+
+/// Accept an SSH host key only if the configured `known_hosts` lists it for `host`.
+fn check_ssh_host_key(
+    known_hosts: Option<&std::path::Path>,
+    host: &str,
+    sha256: Option<&[u8; 32]>,
+) -> Result<(), String> {
+    let Some(path) = known_hosts else {
+        return Err(format!(
+            "{host} is an SSH remote, which needs ssh_key and known_hosts under [push]"
+        ));
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read known_hosts {}: {e}", path.display()))?;
+    if has_hashed_entries(&text) {
+        warn!("known_hosts contains hashed entries, which are not supported and are ignored");
+    }
+    let sha256 =
+        sha256.ok_or_else(|| "the server did not provide a SHA-256 host key hash".to_string())?;
+    if host_key_matches(&text, host, sha256) {
+        Ok(())
+    } else {
+        Err(format!(
+            "host key for {host} is not in {} or has changed",
+            path.display()
+        ))
     }
 }
 
@@ -223,6 +244,29 @@ mod tests {
         ));
         assert!(has_hashed_entries(&file));
         assert!(!has_hashed_entries("git.example.com ssh-ed25519 AAAA\n"));
+    }
+
+    /// Without a configured known_hosts an SSH host key is refused, instead of being passed
+    /// to libgit2, which would read the home directory's ~/.ssh/known_hosts.
+    #[test]
+    fn an_ssh_host_key_without_a_configured_known_hosts_is_refused() {
+        let err =
+            check_ssh_host_key(None, "git.example.com", Some(&fingerprint(b"k"))).unwrap_err();
+        assert!(err.contains("ssh_key and known_hosts"), "{err}");
+    }
+
+    #[test]
+    fn an_ssh_host_key_is_checked_against_the_configured_known_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, line("git.example.com", b"k")).unwrap();
+        assert!(
+            check_ssh_host_key(Some(&path), "git.example.com", Some(&fingerprint(b"k"))).is_ok()
+        );
+        assert!(
+            check_ssh_host_key(Some(&path), "git.example.com", Some(&fingerprint(b"x"))).is_err()
+        );
+        assert!(check_ssh_host_key(Some(&path), "git.example.com", None).is_err());
     }
 
     #[test]

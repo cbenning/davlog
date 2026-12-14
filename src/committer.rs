@@ -413,7 +413,7 @@ impl Actor {
         warn!(?foreign, "not committing: a person has git state in .git");
         self.blocked_until = Some(Instant::now() + RETRY_AFTER_FOREIGN);
         self.reply_waiters(Err(CommitError(
-            "a rebase, merge or index.lock in .git blocks commits; they resume when it clears"
+            "a rebase, merge, index.lock or a HEAD moved off the branch blocks commits; they resume when it clears"
                 .into(),
         )));
     }

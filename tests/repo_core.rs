@@ -706,3 +706,88 @@ fn a_lock_made_long_after_a_crash_is_not_taken_for_the_servers() {
         "the old marker is cleared so it cannot vouch for a later lock"
     );
 }
+
+/// DELETE `a` and MKCOL `a` in one group commit: the file's old blob must not survive,
+/// whether the new directory is empty or not. (libgit2's `add_all` removes the entry for
+/// the file that is gone; this guards that.)
+#[test]
+fn a_file_replaced_by_a_directory_in_one_commit_is_removed() {
+    for with_child in [false, true] {
+        let (dir, repo) = temp_repo("main");
+        write(dir.path(), "a", b"was a file");
+        write(dir.path(), "b.md", b"b");
+        repo.commit_paths(&s(&["a", "b.md"]), "seed", &sig())
+            .unwrap();
+        std::fs::remove_file(dir.path().join("a")).unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        if with_child {
+            write(dir.path(), "a/x.md", b"x");
+        }
+        let outcome = repo
+            .commit_paths(&s(&["a"]), "delete a; mkdir a", &sig())
+            .unwrap();
+        assert!(outcome.is_complete(), "{outcome:?}");
+        let expected = if with_child {
+            vec!["a/x.md", "b.md"]
+        } else {
+            vec!["b.md"]
+        };
+        assert_eq!(head_paths(&repo), expected);
+    }
+}
+
+/// A person's `git switch` or detached checkout leaves no rebase marker, but commits made
+/// then would land on the wrong branch or on no branch at all.
+#[test]
+fn head_moved_off_the_required_branch_counts_as_a_person_working() {
+    use davlog::repo::ForeignStateError;
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "a.md", b"a");
+    repo.commit_paths(&s(&["a.md"]), "a", &sig()).unwrap();
+    assert_eq!(
+        repo.foreign_state(),
+        ForeignState::None,
+        "nothing required yet"
+    );
+    repo.require_head_on("main");
+    assert_eq!(repo.required_branch(), Some("main"));
+    assert_eq!(repo.foreign_state(), ForeignState::None);
+
+    let outside = git2::Repository::open(dir.path()).unwrap();
+    let tip = outside.head().unwrap().peel_to_commit().unwrap();
+    outside.branch("fix", &tip, false).unwrap();
+    write(dir.path(), "b.md", b"b");
+    for (what, switch) in [
+        (
+            "another branch",
+            Box::new(|r: &git2::Repository| r.set_head("refs/heads/fix"))
+                as Box<dyn Fn(&git2::Repository) -> Result<(), git2::Error>>,
+        ),
+        (
+            "a detached HEAD",
+            Box::new(move |r: &git2::Repository| r.set_head_detached(tip.id())),
+        ),
+    ] {
+        switch(&outside).unwrap();
+        assert_eq!(repo.foreign_state(), ForeignState::WrongBranch, "{what}");
+        let err = repo
+            .commit_paths(&s(&["b.md"]), "b", &sig())
+            .expect_err(what);
+        assert_eq!(
+            err.downcast_ref::<ForeignStateError>(),
+            Some(&ForeignStateError(ForeignState::WrongBranch)),
+            "{what}"
+        );
+        outside.set_head("refs/heads/main").unwrap();
+        assert_eq!(repo.foreign_state(), ForeignState::None, "{what}");
+    }
+    assert_eq!(
+        commit_count(&repo),
+        1,
+        "nothing was committed off the branch"
+    );
+    let fix_tip = outside.refname_to_id("refs/heads/fix").unwrap();
+    assert_eq!(fix_tip, local_tip(&repo), "the other branch is untouched");
+    repo.commit_paths(&s(&["b.md"]), "b", &sig()).unwrap();
+    assert_eq!(head_paths(&repo), vec!["a.md", "b.md"]);
+}
