@@ -159,6 +159,14 @@ impl GitFs {
         }
     }
 
+    /// The same file system reporting its changes to `sink`.
+    pub fn with_sink(&self, sink: Arc<dyn ChangeSink>) -> GitFs {
+        GitFs {
+            sink,
+            ..self.clone()
+        }
+    }
+
     /// Repo-relative path with `/` separators ("" for the root). Rejects `.git` components.
     fn rel(&self, path: &DavPath, write: bool) -> FsResult<String> {
         let Ok(text) = std::str::from_utf8(path.as_bytes()) else {

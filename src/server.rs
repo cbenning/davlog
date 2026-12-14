@@ -11,9 +11,9 @@ use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use dav_server::DavHandler;
 use dav_server::body::Body;
 use dav_server::memls::MemLs;
+use dav_server::{DavConfig, DavHandler};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -40,6 +40,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 struct Ctx {
     handler: DavHandler,
+    /// The file system every request uses, each with a sink of its own (see `Scope`).
+    fs: GitFs,
     auth: Arc<Authenticator>,
     failed_login_delay: Duration,
     committer: Committer,
@@ -86,8 +88,8 @@ impl Server {
             cfg.limits.max_file_size,
             Arc::new(committer.clone()),
         );
+        // No file system here: each request brings its own, which reports to its own scope.
         let handler = DavHandler::builder()
-            .filesystem(Box::new(fs))
             .locksystem(MemLs::new())
             .build_handler();
         // With a size cap, the guard walks the whole tree, which can take a while on a big
@@ -104,6 +106,7 @@ impl Server {
         );
         let ctx = Arc::new(Ctx {
             handler,
+            fs,
             auth: Arc::new(Authenticator::new(cfg.auth.clone())),
             failed_login_delay: cfg.auth.failed_login_delay,
             committer,
@@ -802,7 +805,12 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         wrong: wrong_length.clone(),
     };
     let req = Request::from_parts(parts, body);
-    let mut res = ctx.handler.handle(req).await;
+    // The request's changes are recorded through its own scope, so that waiting for the
+    // commit below waits for those changes and no others.
+    let scope = ctx.committer.scope();
+    let fs = ctx.fs.with_sink(Arc::new(scope.clone()));
+    let config = DavConfig::new().filesystem(Box::new(fs));
+    let mut res = ctx.handler.handle_with(config, req).await;
     if wrong_length.load(Ordering::Relaxed) {
         let mut res = text_response(
             StatusCode::BAD_REQUEST,
@@ -824,7 +832,7 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
     if effect.changes()
         && res.status().is_success()
         && ctx.wait_for_commit
-        && let Err(e) = ctx.committer.flush().await
+        && let Err(e) = scope.flush().await
     {
         // A person may have started a rebase or merge after this request passed the gate
         // above. That is the same situation the gate answers with 503, not a failure.

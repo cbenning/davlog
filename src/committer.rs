@@ -2,8 +2,9 @@
 //! when to commit it, according to the configured policy. Changes that arrive while
 //! a commit runs queue up and go into the next one (group commit).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use git2::Signature;
@@ -29,11 +30,6 @@ const RETRY_WHOLE_TREE: Duration = Duration::from_secs(60);
 const RETRY_AFTER_FOREIGN: Duration = Duration::from_secs(1);
 /// How long to wait before looking again at a path that kept changing while being staged.
 const RETRY_AFTER_CHANGING: Duration = Duration::from_millis(200);
-/// A request records its change when its work on disk is done and asks for the commit
-/// right after, so a failed change recorded longer than this before a flush belongs to an
-/// earlier request, which was told when it failed. Later writes are not failed for it, or
-/// one file that keeps failing would turn every write into an error.
-const OWN_CHANGE_WINDOW: Duration = Duration::from_secs(10);
 /// How many failed paths an alert lists.
 const ALERT_PATH_LIMIT: usize = 20;
 
@@ -44,20 +40,31 @@ pub struct CommitError(pub String);
 type Waiter = oneshot::Sender<Result<(), CommitError>>;
 
 enum Msg {
-    /// The change and when it was recorded (not when the actor got to it).
-    Change(Change, Instant),
-    /// Wait for the changes recorded before this message. The `Instant` is when it was sent.
-    Flush(Waiter, Instant),
+    /// The change, its id, and when it was recorded (not when the actor got to it).
+    Change(Change, u64, Instant),
+    /// Wait for these changes.
+    Flush(Wait, Waiter),
     /// Commit everything in the working tree, not only the recorded paths. `String` says
     /// what prompted it ("at startup", ...), for the commit message and the log.
     CommitAll(String, Option<Waiter>),
     Shutdown(Waiter),
 }
 
+/// Which changes a flush waits for.
+enum Wait {
+    /// The ones with these ids.
+    Changes(Vec<u64>),
+    /// Every change recorded so far.
+    Everything,
+}
+
 /// Handle to the commit actor. Cheap to clone.
 #[derive(Clone)]
 pub struct Committer {
     tx: mpsc::UnboundedSender<Msg>,
+    /// Ids are given out here, by whoever records, so a caller knows its changes' ids
+    /// without waiting for the actor.
+    next_id: Arc<AtomicU64>,
 }
 
 impl Committer {
@@ -77,7 +84,6 @@ impl Committer {
             alerts,
             rx,
             pending: Vec::new(),
-            next_seq: 0,
             failed: BTreeMap::new(),
             retry_failed_at: None,
             changing: BTreeSet::new(),
@@ -90,7 +96,10 @@ impl Committer {
             waiters: Vec::new(),
         };
         tokio::spawn(actor.run());
-        Committer { tx }
+        Committer {
+            tx,
+            next_id: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// False once the actor has stopped, whether it was told to or died.
@@ -98,20 +107,32 @@ impl Committer {
         !self.tx.is_closed()
     }
 
-    /// Report a mutation. Never blocks and never fails the caller.
-    pub fn record(&self, change: Change) {
-        if self.tx.send(Msg::Change(change, Instant::now())).is_err() {
+    /// Report a mutation. Never blocks and never fails the caller. Returns the change's id.
+    pub fn record(&self, change: Change) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if self
+            .tx
+            .send(Msg::Change(change, id, Instant::now()))
+            .is_err()
+        {
             error!("committer has stopped; change was not recorded");
+        }
+        id
+    }
+
+    /// A sink for the changes of one request, which can then wait for exactly those.
+    pub fn scope(&self) -> Scope {
+        Scope {
+            committer: self.clone(),
+            ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Commit everything recorded so far now, and wait for the result. It is an error if a
-    /// change recorded shortly before this call (the caller's own, as far as can be told)
-    /// could not be committed. A path that has been failing for longer is not reported
-    /// again here: it stays in the status and the alerts until it is fixed.
+    /// Commit everything recorded so far now, and wait for the result. It is an error if
+    /// any of it could not be committed. For callers that do not own particular changes,
+    /// such as the pusher; a request waits for its own with `Scope::flush`.
     pub async fn flush(&self) -> Result<(), CommitError> {
-        let now = Instant::now();
-        self.request(move |tx| Msg::Flush(tx, now)).await
+        self.request(|tx| Msg::Flush(Wait::Everything, tx)).await
     }
 
     /// Commit everything in the working tree that differs from HEAD, for example changes
@@ -156,20 +177,55 @@ impl ChangeSink for Committer {
     }
 }
 
+/// The changes one request made. Its `flush` waits for those changes and no others, so
+/// a file that keeps failing to commit fails the requests that wrote it, not every request
+/// after them.
+#[derive(Clone)]
+pub struct Scope {
+    committer: Committer,
+    ids: Arc<Mutex<Vec<u64>>>,
+}
+
+impl ChangeSink for Scope {
+    fn record(&self, change: Change) {
+        let id = self.committer.record(change);
+        self.ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(id);
+    }
+}
+
+impl Scope {
+    /// Commit now and wait until every change recorded through this scope has been tried.
+    /// It is an error if one of them could not be committed; the change stays on disk and
+    /// is retried, and the status and alerts say so. A change another request is still
+    /// writing counts as done: that request waits for its own commit.
+    pub async fn flush(&self) -> Result<(), CommitError> {
+        let ids = self
+            .ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.committer
+            .request(|tx| Msg::Flush(Wait::Changes(ids), tx))
+            .await
+    }
+}
+
 /// A recorded change not committed yet.
 struct Pending {
     change: Change,
-    /// Order of recording, to tell which changes came before a flush.
-    seq: u64,
-    at: Instant,
+    /// The ids it was recorded under: more than one when the same change was recorded again
+    /// while it was waiting, which keeps the list as long as the number of distinct changes.
+    ids: Vec<u64>,
 }
 
-/// A request waiting for the changes recorded before it.
+/// A request waiting for its changes.
 struct FlushWaiter {
     tx: Waiter,
-    /// Changes with a lower `seq` were recorded before the flush.
-    upto: u64,
-    at: Instant,
+    /// A change is waited for while it is pending; once committed it is gone.
+    ids: HashSet<u64>,
 }
 
 /// A request to commit the whole working tree.
@@ -190,7 +246,6 @@ struct Actor {
     alerts: Arc<dyn AlertSink>,
     rx: mpsc::UnboundedReceiver<Msg>,
     pending: Vec<Pending>,
-    next_seq: u64,
     /// Recorded paths that failed at their last attempt, with the reason. They are tried
     /// again at `retry_failed_at`, not with every new change.
     failed: BTreeMap<String, String>,
@@ -301,7 +356,7 @@ impl Actor {
 
     fn absorb(&mut self, msg: Msg, shutdown: &mut Option<Waiter>) {
         match msg {
-            Msg::Change(change, at) => {
+            Msg::Change(change, id, at) => {
                 self.first_at.get_or_insert(at);
                 self.last_at = Some(at);
                 for path in change.staged_paths() {
@@ -312,19 +367,19 @@ impl Actor {
                 // The same change again (a client retrying an upload while commits fail)
                 // is kept once, at its latest place, so the list stays bounded by the
                 // number of distinct changes and the message still reads in order.
-                self.pending.retain(|pending| pending.change != change);
-                self.pending.push(Pending {
-                    change,
-                    seq: self.next_seq,
-                    at,
-                });
-                self.next_seq += 1;
+                let mut ids = vec![id];
+                if let Some(earlier) = self.pending.iter().position(|p| p.change == change) {
+                    ids.extend(self.pending.remove(earlier).ids);
+                }
+                self.pending.push(Pending { change, ids });
             }
-            Msg::Flush(tx, at) => self.waiters.push(FlushWaiter {
-                tx,
-                upto: self.next_seq,
-                at,
-            }),
+            Msg::Flush(wait, tx) => {
+                let ids = match wait {
+                    Wait::Changes(ids) => ids.into_iter().collect(),
+                    Wait::Everything => self.pending.iter().flat_map(|p| p.ids.clone()).collect(),
+                };
+                self.waiters.push(FlushWaiter { tx, ids });
+            }
             Msg::CommitAll(when, tx) => match &mut self.whole_tree {
                 Some(tree) => {
                     tree.when = when;
@@ -387,24 +442,22 @@ impl Actor {
         }
     }
 
-    /// Answer every waiter that can be answered now. A waiter gets an error when one of the
-    /// changes recorded shortly before its flush failed; it keeps waiting while a change
-    /// recorded before it has not been tried yet; otherwise it gets success. So it is never
-    /// told success while one of its own changes is uncommitted, and a path that has been
-    /// failing for a while does not fail it.
+    /// Answer every waiter that can be answered now. A waiter gets an error when one of its
+    /// changes failed; it keeps waiting while one of its changes has not been tried yet;
+    /// otherwise it gets success. So it is never told success while one of its own changes
+    /// is uncommitted, and a path that fails for someone else does not fail it.
     fn answer_waiters(&mut self) {
         let mut keep = Vec::new();
         for waiter in std::mem::take(&mut self.waiters) {
             let mut error = None;
             let mut waiting = false;
-            for pending in self.pending.iter().filter(|p| p.seq < waiter.upto) {
-                let own = waiter.at.saturating_duration_since(pending.at) <= OWN_CHANGE_WINDOW;
+            let own = |p: &&Pending| p.ids.iter().any(|id| waiter.ids.contains(id));
+            for pending in self.pending.iter().filter(own) {
                 for path in pending.change.staged_paths() {
                     match self.failed.get(path) {
-                        Some(e) if own => {
+                        Some(e) => {
                             error.get_or_insert_with(|| format!("{path}: {e}"));
                         }
-                        Some(_) => {}
                         // being written by another request, which waits for its own commit
                         None if self.changing.contains(path) => {}
                         None => waiting = true,

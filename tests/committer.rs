@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use common::*;
 use davlog::change::{Change, Op};
-use davlog::committer::Committer;
+use davlog::committer::{Committer, Scope};
 use davlog::config::{CommitConfig, CommitMode};
 use davlog::notify::EventKind;
 use davlog::repo::Repo;
@@ -40,6 +40,15 @@ fn fixture(mode: CommitMode) -> Fixture {
 fn put(f: &Fixture, rel: &str) {
     write(f.dir.path(), rel, rel.as_bytes());
     f.committer.record(Change::new(Op::Put, rel));
+}
+
+/// Write a file the way a request does: its change is recorded through a scope of its own,
+/// which the request then waits on.
+fn put_in_scope(f: &Fixture, rel: &str) -> Scope {
+    write(f.dir.path(), rel, rel.as_bytes());
+    let scope = f.committer.scope();
+    davlog::change::ChangeSink::record(&scope, Change::new(Op::Put, rel));
+    scope
 }
 
 #[tokio::test(start_paused = true)]
@@ -420,27 +429,31 @@ async fn writes_while_every_commit_fails_get_an_error_and_are_committed_later() 
 }
 
 /// One path that keeps failing must not turn every later write into an error, and must not
-/// be staged again for each of them: its own request was told, the alert stays up, and it
-/// is retried on the backoff timer only.
+/// be staged again for each of them: the requests that wrote it are told, however late they
+/// ask, the alert stays up, and it is retried on the backoff timer only.
 #[tokio::test(start_paused = true)]
 async fn a_path_that_keeps_failing_does_not_fail_later_writes_to_other_paths() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture(CommitMode::PerRequest);
-    put(&f, "bad.md");
+    let own_scope = put_in_scope(&f, "bad.md");
     let bad = f.dir.path().join("bad.md");
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let own = f.committer.flush().await;
+    let own = own_scope.flush().await;
     assert!(
         own.as_ref().is_err_and(|e| e.0.contains("bad.md")),
         "its own request is told: {own:?}"
     );
-    // a while later, the file is still unreadable
+    // a while later, the file is still unreadable, and its request is still told
     tokio::time::advance(Duration::from_secs(30)).await;
     settle().await;
+    let late = own_scope.flush().await;
+    assert!(
+        late.as_ref().is_err_and(|e| e.0.contains("bad.md")),
+        "a request that asks late is told too: {late:?}"
+    );
     let alerts = f.sink.count();
     for i in 0..20 {
-        put(&f, &format!("f{i:02}.md"));
-        f.committer
+        put_in_scope(&f, &format!("f{i:02}.md"))
             .flush()
             .await
             .unwrap_or_else(|e| panic!("f{i:02}.md was committed, yet: {e}"));
@@ -501,4 +514,22 @@ async fn a_change_recorded_many_times_is_kept_once() {
         head_message(&f.repo),
         "davlog: 2 changes\n\nput b.md\nput a.md"
     );
+}
+
+/// A request whose change was recorded again by a later request (a client retrying) must
+/// still be told its change failed: the two share one pending entry, and the first request
+/// must not read its disappearance from the list as a commit.
+#[tokio::test(start_paused = true)]
+async fn a_change_recorded_again_still_fails_the_request_that_recorded_it_first() {
+    let f = fixture(CommitMode::PerRequest);
+    set_objects_readonly(f.dir.path(), true);
+    let first = put_in_scope(&f, "a.md");
+    let second = put_in_scope(&f, "a.md");
+    assert!(first.flush().await.is_err(), "commits are failing");
+    assert!(second.flush().await.is_err(), "commits are failing");
+    set_objects_readonly(f.dir.path(), false);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| head_paths(&f.repo) == vec!["a.md"]).await;
+    first.flush().await.unwrap();
+    second.flush().await.unwrap();
 }
