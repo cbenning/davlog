@@ -321,15 +321,15 @@ impl Actor {
                 return;
             }
         };
+        let commit_all = self.commit_all.take();
         if let Some(oid) = outcome.oid {
             let short = &oid.to_string()[..7];
-            match self.commit_all.take() {
+            match &commit_all {
                 Some(when) => info!(oid = %short, "committed changes found {when}"),
                 None => info!(oid = %short, "committed {}", log_summary(&self.pending)),
             }
             self.status.set_last_commit(SystemTime::now());
         }
-        self.commit_all = None;
         self.keep_only(&outcome);
         if !outcome.failed.is_empty() {
             // The rest was committed, but these paths were not, and nothing will retry them
