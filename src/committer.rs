@@ -302,9 +302,7 @@ impl Actor {
             }
         }
     }
-}
 
-impl Actor {
     /// A person has git state in `.git`: keep everything pending and look again shortly.
     fn defer_for_foreign_state(&mut self, foreign: ForeignState) {
         self.status.set_foreign_state(foreign);

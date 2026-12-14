@@ -95,6 +95,11 @@ const IN_PROGRESS_MARKERS: [&str; 6] = [
     "sequencer",
 ];
 
+/// How far before the marker's mtime an own lock's mtime may be (coarse timestamps).
+const OWN_LOCK_SLACK: Duration = Duration::from_secs(2);
+/// How long after the marker was created libgit2 may still have been writing the lock.
+const OWN_LOCK_WINDOW: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub struct Repo {
     inner: Arc<Inner>,
@@ -384,11 +389,6 @@ impl Repo {
         removed
     }
 }
-
-/// How far before the marker's mtime an own lock's mtime may be (coarse timestamps).
-const OWN_LOCK_SLACK: Duration = Duration::from_secs(2);
-/// How long after the marker was created libgit2 may still have been writing the lock.
-const OWN_LOCK_WINDOW: Duration = Duration::from_secs(60);
 
 fn markers_present(git: &Path) -> bool {
     IN_PROGRESS_MARKERS
