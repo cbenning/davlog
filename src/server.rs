@@ -408,11 +408,41 @@ fn busy_response(text: &'static str) -> Response<Body> {
     res
 }
 
-fn is_mutating(method: &Method) -> bool {
-    matches!(
-        method.as_str(),
-        "PUT" | "DELETE" | "MKCOL" | "MOVE" | "COPY" | "PROPPATCH" | "LOCK" | "PATCH"
-    )
+/// What a request method does to the tree, decided once per request. Each kind includes
+/// the ones before it: an upload adds data, and adding data is a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Effect {
+    /// Reads, listings, OPTIONS, UNLOCK and anything dav-server refuses on its own.
+    Read,
+    /// Changes the tree or its locks, so it waits while a person has git state in `.git`.
+    Change,
+    /// Can make the repository bigger, so it is refused while the disk is too full.
+    AddData,
+    /// Sends a file body (PUT, PATCH): size limit and declared length apply.
+    Upload,
+}
+
+impl Effect {
+    fn of(method: &Method) -> Effect {
+        match method.as_str() {
+            "PUT" | "PATCH" => Effect::Upload,
+            "COPY" | "MKCOL" => Effect::AddData,
+            "DELETE" | "MOVE" | "PROPPATCH" | "LOCK" => Effect::Change,
+            _ => Effect::Read,
+        }
+    }
+
+    fn changes(self) -> bool {
+        self >= Effect::Change
+    }
+
+    fn adds_data(self) -> bool {
+        self >= Effect::AddData
+    }
+
+    fn is_upload(self) -> bool {
+        self == Effect::Upload
+    }
 }
 
 /// Request path, percent-decoded, is valid UTF-8. Works on bytes: the raw path may hold
@@ -718,8 +748,8 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         return refused;
     }
 
-    let mutating = is_mutating(req.method());
-    if mutating {
+    let effect = Effect::of(req.method());
+    if effect.changes() {
         let foreign = ctx.repo.foreign_state();
         ctx.status.set_foreign_state(foreign);
         if foreign != ForeignState::None {
@@ -730,7 +760,7 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         }
     }
 
-    if matches!(req.method().as_str(), "PUT" | "COPY" | "MKCOL" | "PATCH")
+    if effect.adds_data()
         && let Err(problem) = ctx.disk.check()
     {
         warn!(%problem, "refusing a write: the disk is too full");
@@ -740,7 +770,7 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         );
     }
 
-    let upload = matches!(req.method().as_str(), "PUT" | "PATCH");
+    let upload = effect.is_upload();
     let expected = upload.then(|| declared_length(&req)).flatten();
     if upload && expected.is_none() && req.headers().contains_key(header::CONTENT_RANGE) {
         // dav-server takes such a body's length from the range alone and would only notice
@@ -751,15 +781,10 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         );
     }
 
-    if let Some(max) = ctx.max_file_size {
-        let declared = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if upload && declared.is_some_and(|n| n > max) {
-            return text_response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large\n");
-        }
+    if let (Some(max), Some(declared)) = (ctx.max_file_size, expected)
+        && declared > max
+    {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large\n");
     }
 
     let propfind = req.method().as_str() == "PROPFIND";
@@ -796,7 +821,7 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
     if propfind && res.status().as_u16() == 207 {
         res = quote_getetags(res, MAX_PROPFIND_RESPONSE).await;
     }
-    if mutating
+    if effect.changes()
         && res.status().is_success()
         && ctx.wait_for_commit
         && let Err(e) = ctx.committer.flush().await
@@ -921,6 +946,29 @@ mod tests {
             "",
         ] {
             assert!(!is_inert_content(active), "{active}");
+        }
+    }
+
+    #[test]
+    fn methods_are_classified_once_and_consistently() {
+        let of = |m: &str| Effect::of(&Method::from_bytes(m.as_bytes()).unwrap());
+        for m in ["PUT", "PATCH"] {
+            assert!(
+                of(m).is_upload() && of(m).adds_data() && of(m).changes(),
+                "{m}"
+            );
+        }
+        for m in ["COPY", "MKCOL"] {
+            assert!(
+                !of(m).is_upload() && of(m).adds_data() && of(m).changes(),
+                "{m}"
+            );
+        }
+        for m in ["DELETE", "MOVE", "PROPPATCH", "LOCK"] {
+            assert!(!of(m).adds_data() && of(m).changes(), "{m}");
+        }
+        for m in ["GET", "HEAD", "PROPFIND", "OPTIONS", "UNLOCK", "BREW"] {
+            assert_eq!(of(m), Effect::Read, "{m}");
         }
     }
 
