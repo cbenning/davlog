@@ -1,6 +1,9 @@
 # Example configuration. Copy to /etc/davlog/davlog.toml and edit.
 # Secrets can also come from environment variables, which win over files:
 #   DAVLOG_PASSWORD, DAVLOG_SMTP_PASSWORD, DAVLOG_PUSH_TOKEN, DAVLOG_PUSH_SSH_PASSPHRASE
+# DAVLOG_SMTP_PASSWORD goes to the [[notify.email]] entry with a username; with several
+# such entries, give each its own password_file instead.
+# Secret files and known_hosts must be outside repo_path, or davlog refuses to start.
 
 [server]
 listen = "127.0.0.1:8080"
@@ -48,7 +51,8 @@ pack_limit = 20
 
 # Extra git settings, written to the repo-local config at every startup.
 # The host's system/global git config is ignored; set everything here.
-# Keys under remote.* (use [push]), core.bare and core.worktree are rejected.
+# Keys under remote.* (use [push]), include.* and includeIf.*, core.bare and core.worktree
+# are rejected.
 [git.config]
 "core.autocrlf" = "false"
 
@@ -57,19 +61,21 @@ pack_limit = 20
 [push]
 enabled = true
 remote = "origin"
-url = "git@example.com:me/notes.git"
+url = "git@example.com:me/notes.git"    # no password in the url; an SSH url needs ssh_key
 branch = "main"
 interval = "10m"
 ssh_key = "/etc/davlog/id_ed25519"      # or token_file = "/etc/davlog/token" for https
 known_hosts = "/etc/davlog/known_hosts" # required with ssh_key
 
 [notify]
-rate_limit = "24h"
+rate_limit = "24h"           # repeat an alert at most this often while it lasts; must be above zero
 
 [[notify.email]]
 smtp_host = "smtp.example.com"
 smtp_port = 587
 tls = "starttls"             # starttls | implicit | none
+# The login is optional (leave out both for a relay that needs none). With tls = "none" a
+# login is allowed only for a relay on localhost, since the password would travel unencrypted.
 username = "alerts@example.com"
 password_file = "/etc/davlog/smtp-password"
 from = "davlog <alerts@example.com>"

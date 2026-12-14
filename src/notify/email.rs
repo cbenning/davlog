@@ -33,14 +33,15 @@ impl EmailNotifier {
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.smtp_host)
             }
         };
-        let transport = builder
-            .port(cfg.smtp_port)
-            .credentials(Credentials::new(
-                cfg.username.clone(),
-                cfg.password.expose().to_string(),
-            ))
-            .timeout(Some(SMTP_TIMEOUT))
-            .build();
+        let mut builder = builder.port(cfg.smtp_port).timeout(Some(SMTP_TIMEOUT));
+        // Without credentials lettre never sends AUTH, which is what a local relay wants.
+        if let Some(creds) = &cfg.credentials {
+            builder = builder.credentials(Credentials::new(
+                creds.username.clone(),
+                creds.password.expose().to_string(),
+            ));
+        }
+        let transport = builder.build();
         Self::with_transport(cfg, transport)
     }
 }
@@ -114,7 +115,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EmailConfig, EmailTls, Secret};
+    use crate::config::{EmailConfig, EmailTls, Secret, SmtpCredentials};
     use crate::notify::{Event, EventKind, Notifier, Severity};
     use lettre::transport::stub::AsyncStubTransport;
 
@@ -123,8 +124,10 @@ mod tests {
             smtp_host: "smtp.example.com".into(),
             smtp_port: 587,
             tls,
-            username: "alerts@example.com".into(),
-            password: Secret::new("secret".into()),
+            credentials: Some(SmtpCredentials {
+                username: "alerts@example.com".into(),
+                password: Secret::new("secret".into()),
+            }),
             from: "davlog <alerts@example.com>".into(),
             to: vec!["me@example.com".into(), "you@example.com".into()],
         }
