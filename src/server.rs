@@ -6,7 +6,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -220,6 +221,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 enum BodyError {
     Read(BoxError),
     Stalled,
+    WrongLength,
 }
 
 impl std::fmt::Display for BodyError {
@@ -227,6 +229,9 @@ impl std::fmt::Display for BodyError {
         match self {
             BodyError::Read(e) => write!(f, "{e}"),
             BodyError::Stalled => f.write_str("the client stopped sending the request body"),
+            BodyError::WrongLength => {
+                f.write_str("the request body is not as long as the request said")
+            }
         }
     }
 }
@@ -273,6 +278,76 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+/// An upload body that must be exactly `expected` bytes long (no check when `None`).
+///
+/// dav-server compares an upload's length with the one the request declared only after the
+/// filesystem's `flush` has put the file in place, so a body that is too long or too short
+/// would be committed while the client is told 400. Failing the body instead makes
+/// dav-server stop before `flush`, and the temp file is thrown away. `wrong` records that
+/// this happened, so the answer can say why.
+struct ExactLength<B> {
+    inner: B,
+    expected: Option<u64>,
+    seen: u64,
+    wrong: Arc<AtomicBool>,
+}
+
+impl<B> http_body::Body for ExactLength<B>
+where
+    B: http_body::Body<Data = bytes::Bytes, Error = BodyError> + Unpin,
+{
+    type Data = bytes::Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        let frame = ready!(Pin::new(&mut this.inner).poll_frame(cx));
+        let Some(expected) = this.expected else {
+            return Poll::Ready(frame);
+        };
+        let wrong = match &frame {
+            Some(Ok(frame)) => {
+                this.seen += frame.data_ref().map_or(0, |d| d.len() as u64);
+                this.seen > expected
+            }
+            Some(Err(_)) => false,
+            None => this.seen < expected,
+        };
+        if wrong {
+            this.wrong.store(true, Ordering::Relaxed);
+            return Poll::Ready(Some(Err(BodyError::WrongLength)));
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream() && self.expected.is_none_or(|n| self.seen == n)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// The body length an upload declares, read the way dav-server reads it: `Content-Length`,
+/// or else `X-Expected-Entity-Length` (macOS Finder sends it with a chunked body).
+fn declared_length(req: &Request<Incoming>) -> Option<u64> {
+    let number = |name: header::HeaderName| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    if req.headers().contains_key(header::CONTENT_LENGTH) {
+        number(header::CONTENT_LENGTH)
+    } else {
+        number(header::HeaderName::from_static("x-expected-entity-length"))
     }
 }
 
@@ -610,21 +685,48 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         );
     }
 
+    let upload = matches!(req.method().as_str(), "PUT" | "PATCH");
+    let expected = upload.then(|| declared_length(&req)).flatten();
+    if upload && expected.is_none() && req.headers().contains_key(header::CONTENT_RANGE) {
+        // dav-server takes such a body's length from the range alone and would only notice
+        // a short body after the partial content had replaced the file.
+        return text_response(
+            StatusCode::LENGTH_REQUIRED,
+            "an upload with Content-Range needs a Content-Length\n",
+        );
+    }
+
     if let Some(max) = ctx.max_file_size {
         let declared = req
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        if matches!(req.method().as_str(), "PUT" | "PATCH") && declared.is_some_and(|n| n > max) {
+        if upload && declared.is_some_and(|n| n > max) {
             return text_response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large\n");
         }
     }
 
     let propfind = req.method().as_str() == "PROPFIND";
+    let wrong_length = Arc::new(AtomicBool::new(false));
     let (parts, body) = req.into_parts();
-    let req = Request::from_parts(parts, IdleTimeout::new(body, ctx.body_idle_timeout));
+    let body = ExactLength {
+        inner: IdleTimeout::new(body, ctx.body_idle_timeout),
+        expected,
+        seen: 0,
+        wrong: wrong_length.clone(),
+    };
+    let req = Request::from_parts(parts, body);
     let mut res = ctx.handler.handle(req).await;
+    if wrong_length.load(Ordering::Relaxed) {
+        let mut res = text_response(
+            StatusCode::BAD_REQUEST,
+            "the request body is not as long as the request said; nothing was changed\n",
+        );
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return res;
+    }
     if propfind && res.status().as_u16() == 207 {
         res = quote_getetags(res, MAX_PROPFIND_RESPONSE).await;
     }
