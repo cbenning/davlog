@@ -384,3 +384,154 @@ fn the_repack_process_starts_as_the_preferred_out_of_memory_victim() {
     let score = std::fs::read_to_string(&seen).unwrap();
     assert_eq!(score.trim(), "1000", "set before the program started");
 }
+
+/// Files under `dir` that this process still has open or mapped although they were deleted.
+/// Their disk space is not freed until the process lets go of them.
+fn deleted_but_held(dir: &Path) -> Vec<String> {
+    let dir = dir.canonicalize().unwrap().to_string_lossy().to_string();
+    let mut held = Vec::new();
+    for fd in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+        if let Ok(target) = std::fs::read_link(fd.path()) {
+            let target = target.to_string_lossy().to_string();
+            if target.starts_with(&dir) && target.ends_with(" (deleted)") {
+                held.push(format!("fd {target}"));
+            }
+        }
+    }
+    for line in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {
+        if line.contains(&dir) && line.ends_with(" (deleted)") {
+            held.push(format!("map {line}"));
+        }
+    }
+    held
+}
+
+/// libgit2's refresh never drops a pack that was deleted, so the server's handle kept every
+/// replaced pack open, and its disk space in use, for the life of the process.
+#[test]
+fn after_a_consolidating_repack_no_deleted_pack_stays_open() {
+    let (dir, repo) = temp_repo("main");
+    for _ in 0..3 {
+        commits(&repo, dir.path(), 15);
+        repo.maintain(&MaintenanceLimits {
+            loose_objects: 5,
+            packs: 100,
+        })
+        .unwrap();
+        // the server's own handle reads from every pack, as commits and pushes do
+        assert_history_readable_through(&repo);
+    }
+    let before = packs(dir.path());
+    assert_eq!(before.len(), 3, "{before:?}");
+
+    let report = repo
+        .maintain(&MaintenanceLimits {
+            loose_objects: 100_000,
+            packs: 1,
+        })
+        .unwrap();
+    assert!(
+        report.consolidated && report.packs_removed == 3,
+        "{report:?}"
+    );
+    // keep using the handle afterwards
+    assert_history_readable_through(&repo);
+    write(dir.path(), "after.md", b"after\n");
+    repo.commit_paths(&["after.md".to_string()], "after", &sig())
+        .unwrap();
+    let held = deleted_but_held(dir.path());
+    assert!(
+        held.is_empty(),
+        "still held after the repack:\n{}",
+        held.join("\n")
+    );
+}
+
+/// Read every commit, tree and blob through the server's shared handle.
+fn assert_history_readable_through(repo: &Repo) {
+    repo.with_repository(|r| {
+        let mut walk = r.revwalk().unwrap();
+        walk.push_head().unwrap();
+        for id in walk {
+            let commit = r.find_commit(id.unwrap()).unwrap();
+            commit
+                .tree()
+                .unwrap()
+                .walk(git2::TreeWalkMode::PreOrder, |_, entry| {
+                    if entry.kind() == Some(git2::ObjectType::Blob) {
+                        r.find_blob(entry.id()).unwrap();
+                    }
+                    git2::TreeWalkResult::Ok
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// git writes a pack before its index. A pack that has no index yet may belong to a `git gc`
+/// a person is running; its objects are not in the snapshot, so it must not be deleted.
+#[test]
+fn a_pack_without_an_index_is_never_deleted() {
+    let (dir, repo) = temp_repo("main");
+    commits(&repo, dir.path(), 20);
+    repo.maintain(&LOW).unwrap();
+    let pack_dir = dir.path().join(".git/objects/pack");
+    let incoming = pack_dir.join("pack-1111111111111111111111111111111111111111.pack");
+    std::fs::copy(pack_dir.join(&packs(dir.path())[0]), &incoming).unwrap();
+    commits(&repo, dir.path(), 20);
+    let report = repo
+        .maintain(&MaintenanceLimits {
+            loose_objects: 5,
+            packs: 0,
+        })
+        .unwrap();
+    assert!(report.consolidated, "{report:?}");
+    assert_eq!(
+        report.packs_before, 1,
+        "the pack without an index is not counted"
+    );
+    assert!(incoming.exists(), "the pack being written was left alone");
+    assert_history_readable(dir.path(), 40);
+}
+
+/// A person's rebase, merge or `git gc` may be changing the object store; a repack waits.
+#[test]
+fn maintenance_waits_while_a_person_has_git_state() {
+    let (dir, repo) = temp_repo("main");
+    commits(&repo, dir.path(), 20);
+    let before = loose_count(dir.path());
+    for (name, is_dir) in [
+        ("rebase-merge", true),
+        ("index.lock", false),
+        ("gc.pid", false),
+    ] {
+        let path = dir.path().join(".git").join(name);
+        if is_dir {
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            std::fs::write(&path, "1234 host").unwrap();
+        }
+        let report = repo.maintain(&LOW).unwrap();
+        assert!(!report.ran, "{name}: {report:?}");
+        let report = repo
+            .maintain_with_worker(Path::new(env!("CARGO_BIN_EXE_davlog")), &LOW)
+            .unwrap();
+        assert!(!report.ran, "{name}: {report:?}");
+        assert_eq!(loose_count(dir.path()), before, "{name}");
+        if is_dir {
+            std::fs::remove_dir(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    // a gc.pid left by a git that crashed long ago does not block maintenance forever
+    let stale = dir.path().join(".git/gc.pid");
+    std::fs::write(&stale, "1234 host").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(13 * 3600))
+        .unwrap();
+    assert!(repo.maintain(&LOW).unwrap().ran);
+}
