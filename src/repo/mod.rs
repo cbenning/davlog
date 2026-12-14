@@ -467,19 +467,28 @@ fn is_transient(e: &anyhow::Error) -> bool {
 
 /// What a path looks like on disk, to tell whether it changed while it was being staged.
 /// For a directory this covers entries added, removed or renamed directly in it.
-fn fingerprint(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path).ok().map(|md| {
-        (
-            md.dev(),
-            md.ino(),
-            md.size(),
-            md.mtime(),
-            md.mtime_nsec(),
-            md.ctime(),
-            md.ctime_nsec(),
-        )
-    })
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Fingerprint {
+    /// `None` when the path does not exist.
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::symlink_metadata(path).ok()?;
+        Some(Fingerprint {
+            dev: md.dev(),
+            ino: md.ino(),
+            size: md.size(),
+            mtime: (md.mtime(), md.mtime_nsec()),
+            ctime: (md.ctime(), md.ctime_nsec()),
+        })
+    }
 }
 
 /// Stage a path, trying again a few times if it changes underneath us.
@@ -493,11 +502,11 @@ fn stage_with_retry(
     let full = workdir.join(rel);
     let mut attempt = 1;
     loop {
-        let before = fingerprint(&full);
+        let before = Fingerprint::of(&full);
         let Err(e) = stage_path(repo, index, workdir, rel) else {
             return Ok(());
         };
-        if !is_transient(&e) && fingerprint(&full) == before {
+        if !is_transient(&e) && Fingerprint::of(&full) == before {
             return Err(Unstaged::Failed(e));
         }
         if attempt == ATTEMPTS {
