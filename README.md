@@ -219,9 +219,11 @@ You don't run `git init`. davlog creates a repository if the data directory has 
 
 On a terminal it prompts. In a container it prints the choices and exits with **code 10**; answer with `DAVLOG_BOOTSTRAP=clone|init|abort`:
 
-- `clone`: clone the remote
-- `init`: create a repository and keep your files
+- `clone`: clone the remote (offered only when the directory is empty)
+- `init`: create a repository and keep your files, or keep the existing repository as it is
 - `abort`: exit without changing anything
+
+An `init` answer is remembered for that remote and branch (in the repository's git config), so it isn't asked again on the next start.
 
 Exit codes: 0 clean, 1 error, 2 bad usage or config, 10 needs a bootstrap answer.
 
