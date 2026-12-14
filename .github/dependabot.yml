@@ -1,4 +1,6 @@
 # Proposes updates for dependencies, GitHub Actions and the pinned container images.
+# Actions are pinned by commit SHA with the version in a trailing comment; Dependabot updates
+# both.
 version: 2
 updates:
   - package-ecosystem: cargo

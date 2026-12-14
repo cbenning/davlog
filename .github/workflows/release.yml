@@ -4,13 +4,15 @@ name: Release
 # to ghcr.io. Create the release from a commit on main whose Cargo.toml version and
 # CHANGELOG.md heading match the release tag, for example v1.0.0-RC3 and "## 1.0.0-RC3".
 # If the release has no notes, they are filled in from that version's section of CHANGELOG.md.
+#
+# :latest moves only for a full release that is the highest version released so far, so a
+# pre-release or a patch to an older line never replaces it.
 on:
   release:
     types: [published]
 
-permissions:
-  contents: write
-  packages: write
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
@@ -19,8 +21,21 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      latest: ${{ steps.latest.outputs.latest }}
     steps:
-      - uses: actions/checkout@v7
+      # The full history, so the next step can see whether the release commit is on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: The release commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "release $TAG points at $GITHUB_SHA, which is not on main" >&2
+            exit 1
+          fi
       - name: The tag matches the version in Cargo.toml
         run: |
           tag="${TAG#v}"
@@ -33,23 +48,49 @@ jobs:
         run: |
           tag="${TAG#v}"
           grep -q "^## $tag " CHANGELOG.md || { echo "no '## $tag' section in CHANGELOG.md" >&2; exit 1; }
+      # A pre-release, or a version with a suffix such as -RC3, never becomes :latest. Nor does
+      # a full release older than one already published (a fix for an older line).
+      - name: Decide whether this release becomes :latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          version="${TAG#v}"
+          latest=false
+          if [ "$PRERELEASE" != "true" ] && [ "${version#*-}" = "$version" ]; then
+            highest="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+              --limit 1000 --json tagName -q '.[].tagName' \
+              | sed 's/^v//' | grep -v -- '-' | sort -V | tail -n1)"
+            if [ "$highest" = "$version" ]; then
+              latest=true
+            fi
+          fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "tag :latest: $latest"
 
   image:
     needs: check
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # For cosign's keyless signing: GitHub issues an OIDC token that Sigstore turns into a
+      # short-lived certificate naming this workflow.
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          flavor: latest=true
+          flavor: latest=${{ needs.check.outputs.latest }}
           tags: |
             type=semver,pattern={{version}},value=${{ env.TAG }}
             type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
@@ -57,7 +98,8 @@ jobs:
             org.opencontainers.image.title=davlog
             org.opencontainers.image.description=A WebDAV server where every save is a git commit
             org.opencontainers.image.licenses=MIT
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           # amd64 only: an emulated arm64 build takes hours: native arm runners or cross compilation would fix that
@@ -65,14 +107,28 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # SLSA provenance and an SBOM, stored as attestations next to the image.
+          provenance: mode=max
+          sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Signs the pushed digest (which covers every tag) without a stored key. Verify with
+      #   cosign verify ghcr.io/cbenning/davlog:<version> \
+      #     --certificate-identity-regexp '^https://github.com/cbenning/davlog/.github/workflows/release.yml@' \
+      #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
 
   notes:
     needs: image
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Fill in empty release notes from CHANGELOG.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

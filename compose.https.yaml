@@ -2,8 +2,8 @@
 # reachable only from inside the compose network.
 #
 # One-time setup:
-#   mkdir -p data secrets && sudo chown 10001 data
-#   printf '%s' 'choose-a-long-password' > secrets/password
+#   mkdir -p data && sudo chown 10001 data && mkdir -p -m 0700 secrets
+#   printf '%s' 'choose-a-long-password' | sudo install -m 0400 -o 10001 /dev/stdin secrets/password
 #   cp config.docker.example.toml davlog.toml        # then edit
 #
 # Then:
@@ -22,6 +22,9 @@ services:
   davlog:
     image: ${DAVLOG_IMAGE:-ghcr.io/cbenning/davlog:${DAVLOG_VERSION:-latest}}
     restart: unless-stopped
+    # On stop davlog finishes in-flight requests (up to 30 s), makes a last commit and sends
+    # queued alerts. Docker's default of 10 s before SIGKILL can cut that short.
+    stop_grace_period: 60s
     expose:
       - "8080"
     volumes:
