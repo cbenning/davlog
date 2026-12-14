@@ -141,6 +141,43 @@ struct Inner {
     expected_head: OnceLock<String>,
 }
 
+/// The line davlog keeps in `.git/info/attributes`. libgit2 applies the built-in `text`,
+/// `eol`, `crlf` and `ident` filters when it stages a file, so a `.gitattributes` uploaded
+/// by a client would otherwise change what gets committed (CRLF to LF, `$Id: ...$` to
+/// `$Id$`) and the history would no longer hold the bytes that were written. The
+/// repository's own `info/attributes` has the highest precedence, so this line wins over
+/// any `.gitattributes` in the tree.
+///
+/// `!` makes each attribute unspecified rather than unset, so what the operator chose in
+/// `[git.config]` (`core.autocrlf`, `core.eol`) still applies, as if the tree had no
+/// `.gitattributes`. External filter drivers are not run by libgit2 at all; clearing
+/// `filter` keeps it that way should that ever change.
+const KEEP_BYTES_ATTRIBUTES: &str = "* !text !eol !crlf !ident !filter !working-tree-encoding";
+
+/// Put [`KEEP_BYTES_ATTRIBUTES`] at the top of `.git/info/attributes`, once. Later lines
+/// win, so anything a person puts there still takes effect.
+fn keep_bytes_as_written(gitdir: &Path) -> Result<()> {
+    let info = gitdir.join("info");
+    let path = info.join("attributes");
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    if current
+        .lines()
+        .any(|line| line.trim() == KEEP_BYTES_ATTRIBUTES)
+    {
+        return Ok(());
+    }
+    let text = format!(
+        "# Added by {}: a .gitattributes in the tree must not change what is committed.\n{KEEP_BYTES_ATTRIBUTES}\n{current}",
+        crate::brand::NAME
+    );
+    std::fs::create_dir_all(&info).with_context(|| format!("create {}", info.display()))?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))
+}
+
 impl Repo {
     /// Open the repository at `path`, or create one whose unborn HEAD is `branch`.
     /// An existing repository keeps whatever HEAD it has.
@@ -161,6 +198,7 @@ impl Repo {
             .context("repository has no working tree")?
             .to_path_buf();
         let gitdir = repo.path().to_path_buf();
+        keep_bytes_as_written(&gitdir)?;
         let own_index_write_marker = gitdir.join(format!("{}-index-write", crate::brand::NAME));
         Ok(Repo {
             inner: Arc::new(Inner {
