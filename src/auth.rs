@@ -17,8 +17,13 @@ use tokio::time::Instant;
 
 use crate::config::{AuthConfig, PasswordCheck};
 
+/// Constant-time equality that also hides the lengths: comparing the slices directly
+/// returns early when the lengths differ, which tells a guesser the password's length.
+/// Digests always have the same length.
 fn ct_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
+    Sha256::digest(a.as_bytes())
+        .ct_eq(&Sha256::digest(b.as_bytes()))
+        .into()
 }
 
 fn credentials(header: &str) -> Option<(String, String)> {
@@ -181,6 +186,16 @@ mod tests {
 
     fn basic(user: &str, pass: &str) -> String {
         format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
+    }
+
+    #[test]
+    fn ct_eq_compares_whole_values_of_any_length() {
+        assert!(ct_eq("pw", "pw"));
+        assert!(ct_eq("", ""));
+        assert!(!ct_eq("pw", "pw2"));
+        assert!(!ct_eq("pw2", "pw"));
+        assert!(!ct_eq("", "x"));
+        assert!(!ct_eq("pa", "pb"));
     }
 
     #[test]

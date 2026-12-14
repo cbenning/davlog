@@ -79,11 +79,18 @@ impl Server {
             .filesystem(Box::new(fs))
             .locksystem(MemLs::new())
             .build_handler();
-        let disk = Arc::new(DiskGuard::new(
+        // With a size cap, the guard walks the whole tree, which can take a while on a big
+        // repository: keep it off the runtime's threads.
+        let (workdir, min_free, max_repo) = (
             repo.workdir().to_path_buf(),
             cfg.limits.min_free_space,
             cfg.limits.max_repo_size,
-        ));
+        );
+        let disk = Arc::new(
+            tokio::task::spawn_blocking(move || DiskGuard::new(workdir, min_free, max_repo))
+                .await
+                .context("measure the repository")?,
+        );
         let ctx = Arc::new(Ctx {
             handler,
             auth: Arc::new(Authenticator::new(cfg.auth.clone())),
@@ -177,12 +184,15 @@ impl Server {
 }
 
 /// A request body that fails if the client stops sending for `timeout` (zero disables).
-/// The clock restarts every time data arrives, so a slow but steady upload is fine.
+/// The clock runs only while the handler is waiting for the client: it starts when the
+/// handler asks for the next chunk, so a slow but steady upload is fine, and so is time
+/// the server spends writing the previous chunk to a slow disk.
 struct IdleTimeout<B> {
     inner: B,
     timeout: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
-    started: bool,
+    /// The handler asked for a chunk and has not had one since.
+    waiting: bool,
 }
 
 impl<B> IdleTimeout<B> {
@@ -191,7 +201,7 @@ impl<B> IdleTimeout<B> {
             inner,
             timeout,
             sleep: Box::pin(tokio::time::sleep(timeout)),
-            started: false,
+            waiting: false,
         }
     }
 
@@ -204,9 +214,11 @@ impl<B> IdleTimeout<B> {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 #[derive(Debug)]
 enum BodyError {
-    Read(hyper::Error),
+    Read(BoxError),
     Stalled,
 }
 
@@ -221,7 +233,11 @@ impl std::fmt::Display for BodyError {
 
 impl std::error::Error for BodyError {}
 
-impl http_body::Body for IdleTimeout<Incoming> {
+impl<B> http_body::Body for IdleTimeout<B>
+where
+    B: http_body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
     type Data = bytes::Bytes;
     type Error = BodyError;
 
@@ -230,15 +246,16 @@ impl http_body::Body for IdleTimeout<Incoming> {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        if !this.started {
-            // time spent before the handler first reads the body is not the client's fault
-            this.started = true;
+        if !this.waiting {
+            // Time spent before the handler asks for this chunk (before the first read, or
+            // while it wrote the last chunk) is not the client's fault.
+            this.waiting = true;
             this.restart_clock();
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
-                this.restart_clock();
-                Poll::Ready(frame.map(|f| f.map_err(BodyError::Read)))
+                this.waiting = false;
+                Poll::Ready(frame.map(|f| f.map_err(|e| BodyError::Read(e.into()))))
             }
             Poll::Pending => {
                 if !this.timeout.is_zero() && this.sleep.as_mut().poll(cx).is_ready() {
@@ -289,6 +306,20 @@ fn readiness(ctx: &Ctx) -> Response<Body> {
 fn text_response(status: StatusCode, text: &'static str) -> Response<Body> {
     let mut res = Response::new(Body::from(text));
     *res.status_mut() = status;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res
+}
+
+/// 503 with `Retry-After`, for writes while a person has git state in `.git`.
+fn busy_response(text: &'static str) -> Response<Body> {
+    let mut res = text_response(StatusCode::SERVICE_UNAVAILABLE, text);
+    res.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(RETRY_AFTER_SECS),
+    );
     res
 }
 
@@ -299,24 +330,10 @@ fn is_mutating(method: &Method) -> bool {
     )
 }
 
-/// Request path, percent-decoded, is valid UTF-8.
+/// Request path, percent-decoded, is valid UTF-8. Works on bytes: the raw path may hold
+/// non-ASCII characters, and slicing the `&str` could cut one in half.
 fn path_is_utf8(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16)
-        {
-            decoded.push(v);
-            i += 3;
-            continue;
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    std::str::from_utf8(&decoded).is_ok()
+    std::str::from_utf8(&percent_decode(path.as_bytes())).is_ok()
 }
 
 /// A request path or Destination as dav-server resolves it: query cut off, segments
@@ -444,21 +461,38 @@ fn quote_getetag_values(xml: &str) -> String {
     out
 }
 
-async fn quote_getetags(res: Response<Body>, limit: usize) -> Response<Body> {
+async fn quote_getetags<B>(res: Response<B>, limit: usize) -> Response<Body>
+where
+    B: http_body::Body<Data = bytes::Bytes>,
+    B::Error: Into<BoxError>,
+{
     let (mut parts, body) = res.into_parts();
     let bytes = match http_body_util::Limited::new(body, limit).collect().await {
         Ok(collected) => collected.to_bytes(),
-        Err(e) => {
-            error!(error = %e, "could not read the PROPFIND response");
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            error!(
+                limit,
+                "the PROPFIND response is too large to hold in memory"
+            );
             return text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the listing is too large; list subfolders one at a time\n",
             );
         }
+        Err(e) => {
+            error!(error = %e, "could not read the PROPFIND response");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the listing could not be read\n",
+            );
+        }
     };
-    let fixed = match String::from_utf8(bytes.to_vec()) {
+    // Hold at most two copies (the listing and its quoted rewrite): converting `Bytes` that
+    // own their buffer into a `Vec` does not copy, and the input is dropped as soon as the
+    // rewrite exists.
+    let fixed = match String::from_utf8(Vec::from(bytes)) {
         Ok(text) => quote_getetag_values(&text).into_bytes(),
-        Err(_) => bytes.to_vec(),
+        Err(not_utf8) => not_utf8.into_bytes(),
     };
     parts
         .headers
@@ -466,35 +500,43 @@ async fn quote_getetags(res: Response<Body>, limit: usize) -> Response<Body> {
     Response::from_parts(parts, Body::from(bytes::Bytes::from(fixed)))
 }
 
-/// Content types a browser can run script from. Served from our origin, a stored page
-/// could otherwise read other files with the credentials the browser has cached.
-fn is_active_content(content_type: &str) -> bool {
+/// Content types a browser shows without running anything from the file: PDFs, images
+/// other than SVG, audio, video and plain text. Everything else gets a sandbox. A list of
+/// the dangerous types instead would always be missing some: browsers render any `*+xml`
+/// type (Atom, RSS, MathML and many more) as a document that can run script, and a stored
+/// page served from our origin could read other files with the browser's cached login.
+fn is_inert_content(content_type: &str) -> bool {
     let essence = content_type
         .split(';')
         .next()
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    matches!(
-        essence.as_str(),
-        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml"
-    )
+    if essence.ends_with("+xml") || essence.contains("svg") {
+        return false;
+    }
+    match essence.split_once('/') {
+        Some(("image" | "audio" | "video", _)) => true,
+        _ => matches!(essence.as_str(), "application/pdf" | "text/plain"),
+    }
 }
 
 async fn handle(ctx: Arc<Ctx>, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
     let mut res = route(&ctx, peer, req).await;
     let headers = res.headers_mut();
-    headers.insert(header::SERVER, HeaderValue::from_static(brand::USER_AGENT));
+    // The name only: a version would tell a scanner which known bugs to try, and this
+    // header also goes out on unauthenticated answers.
+    headers.insert(header::SERVER, HeaderValue::from_static(brand::NAME));
     // Never let a browser guess a more dangerous type than the one we declared.
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    let active = headers
+    let inert = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(is_active_content);
-    if active {
+        .is_some_and(is_inert_content);
+    if !inert {
         // Pages stay viewable but get a unique origin and no scripts. Not applied to PDFs
         // or images, where `sandbox` would switch off the browser's viewers.
         headers.insert(
@@ -554,15 +596,7 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         let foreign = ctx.repo.foreign_state();
         ctx.status.set_foreign_state(foreign);
         if foreign != ForeignState::None {
-            let mut res = text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the repository is being worked on; try again shortly\n",
-            );
-            res.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static(RETRY_AFTER_SECS),
-            );
-            return res;
+            return busy_response("the repository is being worked on; try again shortly\n");
         }
     }
 
@@ -599,6 +633,19 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         && ctx.wait_for_commit
         && let Err(e) = ctx.committer.flush().await
     {
+        // A person may have started a rebase or merge after this request passed the gate
+        // above. That is the same situation the gate answers with 503, not a failure.
+        let foreign = ctx.repo.foreign_state();
+        if foreign != ForeignState::None {
+            ctx.status.set_foreign_state(foreign);
+            warn!(
+                ?foreign,
+                "a change waits for the work in .git to finish before its commit"
+            );
+            return busy_response(
+                "the change was saved, but the repository is being worked on; it is committed once that is finished\n",
+            );
+        }
         error!(error = %e, "commit failed after a successful request");
         return text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -669,6 +716,47 @@ mod tests {
     }
 
     #[test]
+    fn path_is_utf8_reads_bytes_and_never_splits_a_character() {
+        // a raw multi-byte character right after '%' used to panic on a char boundary
+        assert!(path_is_utf8("/%a\u{e9}"));
+        assert!(path_is_utf8("/%\u{e9}"));
+        assert!(path_is_utf8("/caf%C3%A9/%e2%82%ac"));
+        assert!(path_is_utf8("/100%"));
+        assert!(!path_is_utf8("/%ff%fe"));
+        assert!(!path_is_utf8("/a%c3"));
+    }
+
+    #[test]
+    fn only_inert_types_go_without_a_sandbox() {
+        for inert in [
+            "application/pdf",
+            "image/png",
+            "IMAGE/JPEG",
+            "audio/mpeg",
+            "video/mp4",
+            "text/plain; charset=utf-8",
+        ] {
+            assert!(is_inert_content(inert), "{inert}");
+        }
+        for active in [
+            "text/html",
+            "image/svg+xml",
+            "application/atom+xml",
+            "application/rss+xml",
+            "application/mathml+xml",
+            "text/xsl",
+            "text/xml",
+            "text/markdown",
+            "application/json",
+            "application/octet-stream",
+            "image/x-foo+xml",
+            "",
+        ] {
+            assert!(!is_inert_content(active), "{active}");
+        }
+    }
+
+    #[test]
     fn text_without_getetag_is_unchanged() {
         let xml = "<D:multistatus><D:href>/a</D:href></D:multistatus>";
         assert_eq!(quote_getetag_values(xml), xml);
@@ -687,11 +775,87 @@ mod size_limit_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_read_is_not_reported_as_a_listing_that_is_too_large() {
+        let failing = http_body_util::StreamBody::new(futures_util::stream::iter([Err::<
+            http_body::Frame<bytes::Bytes>,
+            std::io::Error,
+        >(
+            std::io::Error::other("disk on fire"),
+        )]));
+        let res = quote_getetags(Response::new(failing), 1000).await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&text);
+        assert!(!text.contains("too large"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_response_over_the_limit_says_so() {
+        let big = Response::new(Body::from("x".repeat(1000)));
+        let res = quote_getetags(big, 100).await;
+        let text = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&text).contains("too large"));
+    }
+
+    #[tokio::test]
     async fn a_response_under_the_limit_passes_through_quoted() {
         let small = Response::new(Body::from("<D:getetag>a</D:getetag>"));
         let res = quote_getetags(small, 1000).await;
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"<D:getetag>\"a\"</D:getetag>");
+    }
+}
+
+#[cfg(test)]
+mod idle_timeout_tests {
+    use super::*;
+    use bytes::Bytes;
+
+    /// A request body fed by the test, one chunk per message.
+    struct Fed(tokio::sync::mpsc::Receiver<Bytes>);
+
+    impl http_body::Body for Fed {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            self.0
+                .poll_recv(cx)
+                .map(|chunk| chunk.map(|b| Ok(http_body::Frame::data(b))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn time_the_server_spends_on_a_chunk_does_not_count_against_the_client() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut body = IdleTimeout::new(Fed(rx), Duration::from_millis(100));
+        tx.send(Bytes::from_static(b"a")).await.unwrap();
+        assert!(body.frame().await.unwrap().is_ok());
+        // the handler spends a while writing that chunk to a slow disk
+        tokio::time::advance(Duration::from_millis(500)).await;
+        // and the client sends the next one promptly once asked
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(Bytes::from_static(b"b")).await.unwrap();
+            tx
+        });
+        let second = body.frame().await.unwrap();
+        assert!(second.is_ok(), "{:?}", second.err());
+        drop(sender.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_sending_is_still_cut_off() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut body = IdleTimeout::new(Fed(rx), Duration::from_millis(100));
+        tx.send(Bytes::from_static(b"a")).await.unwrap();
+        assert!(body.frame().await.unwrap().is_ok());
+        let stalled = body.frame().await.unwrap();
+        assert!(matches!(stalled, Err(BodyError::Stalled)));
+        drop(tx);
     }
 }
