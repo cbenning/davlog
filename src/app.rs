@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use git2::Signature;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -195,7 +194,12 @@ pub async fn start(
         }
     }
 
-    commit_dirty_tree(&cfg.commit, &repo, alerts.as_ref(), "at startup").await;
+    // /healthz shows when the last commit was made, also across a restart
+    match repo.head_commit_time() {
+        Ok(Some(at)) => status.set_last_commit(at),
+        Ok(None) => {}
+        Err(e) => warn!(error = %format!("{e:#}"), "could not read the time of the last commit"),
+    }
 
     let committer = Committer::spawn(
         repo.clone(),
@@ -203,6 +207,11 @@ pub async fn start(
         status.clone(),
         alerts.clone(),
     );
+    // Changes left on disk by a crash. The committer retries this like any other commit
+    // (and after a person's rebase or merge has finished) until it succeeds.
+    if let Err(e) = committer.commit_all("at startup").await {
+        warn!(error = %e, "could not commit the changes found at startup yet; retrying");
+    }
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
@@ -231,7 +240,7 @@ pub async fn start(
         "git state monitor",
         tokio::spawn(monitor_git_state(
             repo.clone(),
-            cfg.commit.clone(),
+            committer.clone(),
             status.clone(),
             alerts.clone(),
             stop_rx.clone(),
@@ -285,57 +294,15 @@ pub async fn run(
     Ok(AppExit::Clean)
 }
 
-/// Commit a dirty tree left by a crash, unless a person has git state in `.git`. `when` says
-/// what prompted the look, for the commit message and the log ("at startup", ...).
-async fn commit_dirty_tree(
-    commit: &crate::config::CommitConfig,
-    repo: &Repo,
-    alerts: &dyn AlertSink,
-    when: &str,
-) {
-    if repo.foreign_state() != ForeignState::None {
-        return;
-    }
-    let dirty = repo.is_dirty().unwrap_or(false);
-    if !dirty {
-        return;
-    }
-    let (name, email) = (commit.author_name.clone(), commit.author_email.clone());
-    let message = format!("{}: commit changes found {when}", brand::NAME);
-    let repo = repo.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let sig = Signature::now(&name, &email)?;
-        repo.commit_all(&message, &sig)
-    })
-    .await;
-    match result {
-        Ok(Ok(Some(oid))) => info!(%oid, "committed changes found {when}"),
-        Ok(Ok(None)) => {}
-        // a person's git command started after the check above; the monitor looks again
-        // once it clears
-        Ok(Err(e)) if e.is::<repo::ForeignStateError>() => {}
-        Ok(Err(e)) => {
-            warn!(error = %format!("{e:#}"), "could not commit changes found {when}");
-            alerts.alert(Event::new(
-                EventKind::CommitFailed,
-                Severity::Error,
-                format!("could not commit changes found {when}"),
-                format!("{e:#}"),
-            ));
-        }
-        Err(e) => warn!(error = %e, "commit task for changes found {when} failed"),
-    }
-}
-
 /// Watch for a person leaving rebase/merge state or an index.lock in `.git`.
 async fn monitor_git_state(
     repo: Repo,
-    commit: crate::config::CommitConfig,
+    committer: Committer,
     status: Arc<Status>,
     alerts: Arc<dyn AlertSink>,
     stop: watch::Receiver<bool>,
 ) {
-    let mut last = ForeignState::None;
+    let mut held = false;
     let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
     let stopped = stopped(stop);
     tokio::pin!(stopped);
@@ -344,15 +311,10 @@ async fn monitor_git_state(
             _ = ticker.tick() => {
                 let now = repo.foreign_state();
                 status.set_foreign_state(now);
-                match (last, now) {
-                    (ForeignState::None, ForeignState::None) => {}
-                    (ForeignState::None, _) => alerts.alert(Event::new(
-                        EventKind::ForeignGitState,
-                        Severity::Warning,
-                        "a person has rebase or merge state in the repository",
-                        "While it lasts, commits and pushes are skipped and changes over WebDAV return 503. It clears when the rebase or merge is finished or aborted. If nothing is running, a crashed git command may have left a stale .git/index.lock or rebase directory; remove it.",
-                    )),
-                    (_, ForeignState::None) => {
+                match level_change(&mut held, now != ForeignState::None) {
+                    Level::Started => info!(state = ?now, "a person has git state in the repository"),
+                    Level::Cleared => {
+                        info!("the repository is free again");
                         alerts.alert(Event::new(
                             EventKind::Recovered(Box::new(EventKind::ForeignGitState)),
                             Severity::Recovered,
@@ -361,15 +323,47 @@ async fn monitor_git_state(
                         ));
                         // Changes written while it lasted, or left by a crash that also left
                         // the lock, were skipped by the startup check and by the committer.
-                        commit_dirty_tree(&commit, &repo, alerts.as_ref(), "after the repository was freed").await;
+                        committer.request_commit_all("after the repository was freed");
                     }
-                    _ => {}
+                    Level::Ongoing | Level::Fine => {}
                 }
-                last = now;
+                if held {
+                    // every tick: the rate limit makes it one alert and a reminder per period
+                    alerts.alert(Event::new(
+                        EventKind::ForeignGitState,
+                        Severity::Warning,
+                        "a person has rebase or merge state in the repository",
+                        "While it lasts, commits and pushes are skipped and changes over WebDAV return 503. It clears when the rebase or merge is finished or aborted. If nothing is running, a crashed git command may have left a stale .git/index.lock or rebase directory; remove it.",
+                    ));
+                }
             }
             _ = &mut stopped => break,
         }
     }
+}
+
+/// How a condition a monitor watches has changed since its last check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Fine,
+    Started,
+    Ongoing,
+    Cleared,
+}
+
+/// Record whether a problem is present now and say how that changed. Monitors raise their
+/// alert on every check while the problem lasts, not only when it starts: the dispatcher's
+/// rate limit turns that into one alert and a reminder per period, and an alert held back
+/// because the problem came back soon after its recovery is sent once the hold-back ends.
+fn level_change(held: &mut bool, now: bool) -> Level {
+    let change = match (*held, now) {
+        (false, false) => Level::Fine,
+        (false, true) => Level::Started,
+        (true, true) => Level::Ongoing,
+        (true, false) => Level::Cleared,
+    };
+    *held = now;
+    change
 }
 
 /// Alert when the disk gets too full for new data, and again when it recovers.
@@ -388,21 +382,14 @@ async fn monitor_disk(
             _ = ticker.tick() => {
                 let problem = disk.check().err();
                 status.set_disk_low(problem.is_some());
-                match (low, problem) {
-                    (false, Some(problem)) => {
-                        low = true;
-                        warn!(%problem, "writes that add data are being refused");
-                        alerts.alert(Event::new(
-                            EventKind::DiskLow,
-                            Severity::Error,
-                            "the disk is too full for new data",
-                            format!(
-                                "{problem}.\nWrites that add data return 507 until this clears; reads and deletes still work. Free some space or raise the limit."
-                            ),
-                        ));
+                match level_change(&mut low, problem.is_some()) {
+                    Level::Started => {
+                        if let Some(problem) = &problem {
+                            warn!(%problem, "writes that add data are being refused");
+                        }
                     }
-                    (true, None) => {
-                        low = false;
+                    Level::Cleared => {
+                        info!("there is room for new data again");
                         alerts.alert(Event::new(
                             EventKind::Recovered(Box::new(EventKind::DiskLow)),
                             Severity::Recovered,
@@ -410,7 +397,17 @@ async fn monitor_disk(
                             "Writes have resumed.",
                         ));
                     }
-                    _ => {}
+                    Level::Ongoing | Level::Fine => {}
+                }
+                if let Some(problem) = problem {
+                    alerts.alert(Event::new(
+                        EventKind::DiskLow,
+                        Severity::Error,
+                        "the disk is too full for new data",
+                        format!(
+                            "{problem}.\nWrites that add data return 507 until this clears; reads and deletes still work. Free some space or raise the limit."
+                        ),
+                    ));
                 }
             }
             _ = &mut stopped => break,
@@ -468,5 +465,33 @@ async fn maintain_repository(
             }
             Err(e) => warn!(error = %e, "maintenance task failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The monitors raise their alert on every check while a problem lasts, so the
+    /// dispatcher can send reminders and a re-raised alert after a recovery is not lost.
+    #[test]
+    fn a_problem_is_reported_on_every_check_while_it_lasts() {
+        let mut held = false;
+        let seen: Vec<(Level, bool)> = [false, true, true, true, false, false, true]
+            .into_iter()
+            .map(|now| (level_change(&mut held, now), held))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (Level::Fine, false),
+                (Level::Started, true),
+                (Level::Ongoing, true),
+                (Level::Ongoing, true),
+                (Level::Cleared, false),
+                (Level::Fine, false),
+                (Level::Started, true),
+            ]
+        );
     }
 }

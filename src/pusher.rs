@@ -128,20 +128,28 @@ impl Pusher {
                 ),
             ));
         }
+        self.clear_failing("The last push succeeded.");
+    }
+
+    /// The remote answered, so whatever made pushes fail (network, auth, host key) is fixed.
+    /// Clear the failure, and send its recovery if an alert went out for it.
+    fn clear_failing(&mut self, details: &str) {
         if self.consecutive_failures >= FAILURES_BEFORE_ALERT {
             self.status.set_push_failing(false);
             self.alerts.alert(Event::new(
                 EventKind::Recovered(Box::new(EventKind::PushFailing)),
                 Severity::Recovered,
                 "pushes are working again",
-                "The last push succeeded.",
+                details,
             ));
         }
         self.consecutive_failures = 0;
     }
 
     async fn on_diverged(&mut self) -> TickOutcome {
-        self.consecutive_failures = 0;
+        self.clear_failing(
+            "The remote can be reached again. Pushing is paused because the remote branch has diverged; a separate alert says how to fix that.",
+        );
         let repo = self.repo.clone();
         let cfg = self.cfg.clone();
         let diagnosis = tokio::task::spawn_blocking(move || {

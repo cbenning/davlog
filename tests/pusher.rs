@@ -290,3 +290,55 @@ async fn foreign_rebase_state_skips_tick_and_does_not_abort_it() {
     std::fs::remove_dir_all(&rebase).unwrap();
     assert_eq!(f.pusher.tick().await, TickOutcome::Pushed);
 }
+
+/// After pushes failed, a divergence shows the remote is reachable again: the failure is
+/// cleared (with its recovery) instead of staying set forever.
+#[tokio::test]
+async fn failures_then_a_divergence_then_a_push_clear_push_failing_once() {
+    let (mut f, _theirs) = diverged().await;
+    f.repo
+        .with_repository(|r| r.remote_set_url("origin", "/definitely/not/a/repo"))
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(f.pusher.tick().await, TickOutcome::Failed);
+    }
+    assert!(f.status.snapshot().push_failing);
+    assert_eq!(f.sink.kinds(), vec![EventKind::PushFailing]);
+
+    f.repo
+        .with_repository(|r| r.remote_set_url("origin", &f.cfg.url.clone().unwrap()))
+        .unwrap();
+    assert_eq!(f.pusher.tick().await, TickOutcome::Paused);
+    assert!(
+        !f.status.snapshot().push_failing,
+        "the remote answered, so pushes are no longer failing"
+    );
+
+    // the operator resets the remote to our parent; pushing resumes
+    let parent = f.repo.with_repository(|r| {
+        r.head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .parent_id(0)
+            .unwrap()
+    });
+    Repository::open_bare(&f.url)
+        .unwrap()
+        .reference("refs/heads/main", parent, true, "operator reset")
+        .unwrap();
+    assert_eq!(f.pusher.tick().await, TickOutcome::Pushed);
+    let snapshot = f.status.snapshot();
+    assert!(!snapshot.push_failing);
+    assert!(snapshot.push_paused.is_none());
+    assert!(snapshot.problems().is_empty(), "{:?}", snapshot.problems());
+    assert_eq!(
+        f.sink.kinds(),
+        vec![
+            EventKind::PushFailing,
+            EventKind::Recovered(Box::new(EventKind::PushFailing)),
+            EventKind::PushPaused,
+            EventKind::Recovered(Box::new(EventKind::PushPaused)),
+        ]
+    );
+}
