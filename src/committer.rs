@@ -67,7 +67,8 @@ impl Committer {
             paths: BTreeSet::new(),
             first_at: None,
             last_at: None,
-            blocked_until: None,
+            blocked: None,
+            deferred_for: None,
             failing: false,
             commit_all: None,
             waiters: Vec::new(),
@@ -149,12 +150,25 @@ struct Actor {
     paths: BTreeSet<String>,
     first_at: Option<Instant>,
     last_at: Option<Instant>,
-    blocked_until: Option<Instant>,
+    /// No commit is tried before this, and why.
+    blocked: Option<(Instant, Backoff)>,
+    /// The person's git state that commits are waiting on, to log only when it changes.
+    deferred_for: Option<ForeignState>,
     next_tick: Instant,
     failing: bool,
     /// A pending request to commit the whole working tree, and what prompted it.
     commit_all: Option<String>,
     waiters: Vec<Waiter>,
+}
+
+/// Why the next commit waits.
+enum Backoff {
+    /// The last attempt failed with this error.
+    Failure(String),
+    /// A person has git state in `.git`.
+    Foreign,
+    /// A path kept changing while it was staged.
+    Changing,
 }
 
 enum Wake {
@@ -183,8 +197,11 @@ impl Actor {
             while let Ok(m) = self.rx.try_recv() {
                 self.absorb(m, &mut shutdown);
             }
+            self.answer_waiters_during_failure_backoff();
 
-            let force = !self.waiters.is_empty() || shutdown.is_some() || closed;
+            // Shutdown tries once more whatever the backoff says; a waiter waits for it
+            // (see `deadline`).
+            let force = shutdown.is_some() || closed;
             let due = self.deadline().is_some_and(|d| d <= Instant::now());
             if force || due {
                 self.commit_now().await;
@@ -224,6 +241,10 @@ impl Actor {
                 for path in change.staged_paths() {
                     self.paths.insert(path.to_string());
                 }
+                // The same change again (a client retrying an upload while commits fail)
+                // is kept once, at its latest place, so the list stays bounded by the
+                // number of distinct changes and the message still reads in order.
+                self.pending.retain(|pending| *pending != change);
                 self.pending.push(change);
             }
             Msg::Flush(tx) => self.waiters.push(tx),
@@ -238,8 +259,9 @@ impl Actor {
     /// When the next non-forced commit is due. `None` means nothing to wait for.
     fn deadline(&self) -> Option<Instant> {
         let policy = match self.cfg.mode {
-            // not a forced commit: a failed one waits out the backoff like any other
-            _ if self.commit_all.is_some() => Some(Instant::now()),
+            // Someone waits for a commit, or the whole tree is to be committed: now, but
+            // not before the backoff ends.
+            _ if !self.waiters.is_empty() || self.commit_all.is_some() => Some(Instant::now()),
             CommitMode::Interval => Some(self.next_tick),
             _ if self.pending.is_empty() => None,
             CommitMode::PerRequest => Some(Instant::now()),
@@ -249,9 +271,31 @@ impl Actor {
                 Some(quiet.min(cap))
             }
         };
-        match (policy, self.blocked_until) {
+        let blocked_until = match &self.blocked {
+            // Looking for a person's rebase is cheap, so a waiter is answered at once
+            // rather than after the next look.
+            Some((_, Backoff::Foreign)) if !self.waiters.is_empty() => None,
+            Some((until, _)) => Some(*until),
+            None => None,
+        };
+        match (policy, blocked_until) {
             (Some(p), Some(b)) => Some(p.max(b)),
             (p, _) => p,
+        }
+    }
+
+    /// While commits are failing, a request waiting for its commit gets the last error at
+    /// once instead of starting another attempt: in a long outage every request would
+    /// re-stage every pending path. Its change stays pending for the retry.
+    fn answer_waiters_during_failure_backoff(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        if let Some((until, Backoff::Failure(message))) = &self.blocked
+            && *until > Instant::now()
+        {
+            let error = CommitError(message.clone());
+            self.reply_waiters(Err(error));
         }
     }
 
@@ -272,6 +316,9 @@ impl Actor {
         if foreign != ForeignState::None {
             self.defer_for_foreign_state(foreign);
             return;
+        }
+        if self.deferred_for.take().is_some() {
+            info!("the person's git state has cleared; committing again");
         }
 
         let repo = self.repo.clone();
@@ -360,8 +407,8 @@ impl Actor {
         }
         // A path that kept changing is being written by another request, which is answered
         // only after its own commit. Look at it again shortly in any case.
-        self.blocked_until =
-            (!outcome.changing.is_empty()).then(|| Instant::now() + RETRY_AFTER_CHANGING);
+        self.blocked = (!outcome.changing.is_empty())
+            .then(|| (Instant::now() + RETRY_AFTER_CHANGING, Backoff::Changing));
         self.reply_waiters(Ok(()));
     }
 
@@ -387,7 +434,10 @@ impl Actor {
 
     fn on_failure(&mut self, message: String) {
         error!(error = %message, "commit failed");
-        self.blocked_until = Some(Instant::now() + RETRY_AFTER_FAILURE);
+        self.blocked = Some((
+            Instant::now() + RETRY_AFTER_FAILURE,
+            Backoff::Failure(message.clone()),
+        ));
         self.status.set_commit_failing(true);
         self.failing = true;
         // Raised on every failed attempt, not only the first: the dispatcher's rate limit
@@ -410,8 +460,11 @@ impl Actor {
     /// A person has git state in `.git`: keep everything pending and look again shortly.
     fn defer_for_foreign_state(&mut self, foreign: ForeignState) {
         self.status.set_foreign_state(foreign);
-        warn!(?foreign, "not committing: a person has git state in .git");
-        self.blocked_until = Some(Instant::now() + RETRY_AFTER_FOREIGN);
+        // Checked every second while it lasts; logged when it starts or changes.
+        if self.deferred_for.replace(foreign) != Some(foreign) {
+            warn!(?foreign, "not committing: a person has git state in .git");
+        }
+        self.blocked = Some((Instant::now() + RETRY_AFTER_FOREIGN, Backoff::Foreign));
         self.reply_waiters(Err(CommitError(
             "a rebase, merge, index.lock or a HEAD moved off the branch blocks commits; they resume when it clears"
                 .into(),

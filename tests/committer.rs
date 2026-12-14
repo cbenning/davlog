@@ -385,3 +385,60 @@ async fn the_whole_tree_is_committed_once_a_persons_rebase_ends() {
     wait_until(|| head_paths(&f.repo) == vec!["left-behind.md"]).await;
     assert!(f.sink.kinds().is_empty(), "{:?}", f.sink.kinds());
 }
+
+fn head_message(repo: &Repo) -> String {
+    repo.with_repository(|r| {
+        r.head()
+            .unwrap()
+            .peel_to_commit()
+            .unwrap()
+            .message()
+            .unwrap()
+            .to_string()
+    })
+}
+
+/// While commits fail, a request that waits for its commit is answered with the failure at
+/// once instead of starting another attempt: during a long outage each request would
+/// otherwise re-stage every pending path. The retry still comes after the backoff.
+#[tokio::test(start_paused = true)]
+async fn flushes_during_the_failure_backoff_do_not_retry_the_commit() {
+    let f = fixture(CommitMode::PerRequest);
+    set_objects_readonly(f.dir.path(), true);
+    put(&f, "a.md");
+    wait_until(|| f.sink.count() == 1).await;
+    for i in 0..20 {
+        put(&f, &format!("f{i}.md"));
+        let result = f.committer.flush().await;
+        assert!(result.is_err(), "commits are failing: {result:?}");
+    }
+    settle().await;
+    assert_eq!(f.sink.count(), 1, "one attempt, not one per request");
+
+    set_objects_readonly(f.dir.path(), false);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| head_paths(&f.repo).len() == 21).await;
+    f.committer.flush().await.unwrap();
+}
+
+/// The same change recorded again and again (a client retrying an upload while commits fail)
+/// is kept once, so the pending list does not grow without bound and the commit message
+/// does not repeat it.
+#[tokio::test(start_paused = true)]
+async fn a_change_recorded_many_times_is_kept_once() {
+    let f = fixture(CommitMode::PerRequest);
+    set_objects_readonly(f.dir.path(), true);
+    for _ in 0..50 {
+        put(&f, "a.md");
+    }
+    put(&f, "b.md");
+    put(&f, "a.md");
+    wait_until(|| f.sink.count() >= 1).await;
+    set_objects_readonly(f.dir.path(), false);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| commit_count(&f.repo) == 1).await;
+    assert_eq!(
+        head_message(&f.repo),
+        "davlog: 2 changes\n\nput b.md\nput a.md"
+    );
+}

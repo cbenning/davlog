@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -24,7 +24,7 @@ use crate::server::Server;
 use crate::status::Status;
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
-/// How long a background task gets to stop at shutdown, after the final commit.
+/// How long the background tasks get, together, to stop at shutdown after the final commit.
 const TASK_STOP_GRACE: Duration = Duration::from_secs(5);
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -96,16 +96,28 @@ impl App {
             if *self.stop.borrow() {
                 std::future::pending::<()>().await;
             }
-            if !self.committer.is_running() {
-                return "committer".to_string();
-            }
-            if self.server.is_finished() {
-                return "http server".to_string();
-            }
-            if let Some((name, _)) = self.tasks.iter().find(|(_, t)| t.is_finished()) {
-                return (*name).to_string();
+            let dead = if !self.committer.is_running() {
+                Some("committer")
+            } else if self.server.is_finished() {
+                Some("http server")
+            } else {
+                self.tasks
+                    .iter()
+                    .find(|(_, t)| t.is_finished())
+                    .map(|(name, _)| *name)
+            };
+            if let Some(name) = dead {
+                // `shutdown` drains the dispatcher, so this goes out before the exit
+                self.dispatcher.alert(component_stopped(name));
+                return name.to_string();
             }
         }
+    }
+
+    /// Kill the HTTP server task, to test that shutdown still makes the final commit.
+    #[doc(hidden)]
+    pub fn abort_server_for_test(&self) {
+        self.server.abort();
     }
 
     /// Kill a background task, to test that its death is noticed.
@@ -122,22 +134,57 @@ impl App {
     /// deliver any queued alerts.
     pub async fn shutdown(self) -> Result<()> {
         let _ = self.stop.send(true);
-        self.server.await.context("server task")??;
+        // Whatever became of the server, the final commit and the alert drain still run.
+        let failed = match self.server.await {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) => {
+                error!(error = %format!("{e:#}"), "the http server stopped with an error");
+                true
+            }
+            Err(e) => {
+                error!(error = %e, "the http server task failed");
+                e.is_panic()
+            }
+        };
+        if failed {
+            // the rate limit keeps this to one alert if `failure` already raised it
+            self.dispatcher.alert(component_stopped("http server"));
+        }
         // Make the final commit before waiting on anything that can be slow: a push stuck on
         // an unresponsive remote must not delay it, or cost us the chance to make it.
         let committed = self.committer.shutdown().await;
-        for (_, mut task) in self.tasks {
-            if tokio::time::timeout(TASK_STOP_GRACE, &mut task)
-                .await
-                .is_err()
-            {
-                warn!("a background task did not stop in time and was abandoned");
-                task.abort();
-            }
-        }
+        stop_tasks(self.tasks, TASK_STOP_GRACE).await;
         self.dispatcher.drain().await;
         committed.map_err(|e| anyhow!("final commit failed: {e}"))
     }
+}
+
+fn component_stopped(name: &str) -> Event {
+    Event::new(
+        EventKind::ComponentStopped,
+        Severity::Error,
+        format!("the {name} stopped unexpectedly"),
+        format!(
+            "{} is exiting so that it can be restarted (by Docker's restart policy or your service manager). The log says why.",
+            brand::NAME
+        ),
+    )
+}
+
+/// Wait for the tasks to stop, all against one deadline (the container's stop timeout is
+/// shared by every step of the shutdown), and abandon those still running then.
+async fn stop_tasks(tasks: Vec<(&'static str, JoinHandle<()>)>, grace: Duration) {
+    let deadline = tokio::time::Instant::now() + grace;
+    let waits = tasks.into_iter().map(|(name, mut task)| async move {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            warn!(
+                task = name,
+                "a background task did not stop in time and was abandoned"
+            );
+            task.abort();
+        }
+    });
+    futures_util::future::join_all(waits).await;
 }
 
 async fn stopped(mut rx: watch::Receiver<bool>) {
@@ -225,6 +272,8 @@ pub async fn start(
     if let Err(e) = committer.commit_all("at startup").await {
         warn!(error = %e, "could not commit the changes found at startup yet; retrying");
     }
+    // Bind first: if the port is taken, nothing else (a push, a repack) may have started.
+    let server = Server::bind(&cfg, repo.clone(), committer.clone(), status.clone()).await?;
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
 
@@ -252,15 +301,13 @@ pub async fn start(
     tasks.push((
         "git state monitor",
         tokio::spawn(monitor_git_state(
-            repo.clone(),
+            repo,
             committer.clone(),
             status.clone(),
             alerts.clone(),
             stop_rx.clone(),
         )),
     ));
-
-    let server = Server::bind(&cfg, repo, committer.clone(), status.clone()).await?;
     let disk = server.disk();
     tasks.push((
         "disk size refresh",
@@ -322,7 +369,12 @@ async fn monitor_git_state(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let now = repo.foreign_state();
+                // a few file-system calls; off the runtime threads that serve requests
+                let target = repo.clone();
+                let Ok(now) = tokio::task::spawn_blocking(move || target.foreign_state()).await
+                else {
+                    continue;
+                };
                 status.set_foreign_state(now);
                 match level_change(&mut held, now != ForeignState::None) {
                     Level::Started => info!(state = ?now, "a person has git state in the repository"),
@@ -411,7 +463,12 @@ async fn monitor_disk(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let problem = disk.check().err();
+                // statvfs, and a size that may need a tree walk: off the runtime threads
+                let target = disk.clone();
+                let Ok(problem) = tokio::task::spawn_blocking(move || target.check().err()).await
+                else {
+                    continue;
+                };
                 status.set_disk_low(problem.is_some());
                 match level_change(&mut low, problem.is_some()) {
                     Level::Started => {
@@ -502,6 +559,21 @@ async fn maintain_repository(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tasks share one deadline: two that never stop cost the grace period once, not
+    /// once each.
+    #[tokio::test(start_paused = true)]
+    async fn tasks_that_do_not_stop_share_one_deadline() {
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        let quick = tokio::spawn(async {});
+        let started = tokio::time::Instant::now();
+        stop_tasks(
+            vec![("a", stuck()), ("b", quick), ("c", stuck())],
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
 
     /// The monitors raise their alert on every check while a problem lasts, so the
     /// dispatcher can send reminders and a re-raised alert after a recovery is not lost.
