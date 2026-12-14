@@ -68,6 +68,16 @@ impl Server {
         committer: Committer,
         status: Arc<Status>,
     ) -> Result<Server> {
+        // Uploads are staged in `.git` and renamed into the working tree, so it must be a real
+        // folder on the same filesystem, not a gitfile or a symlink to a git dir elsewhere.
+        let dot_git = repo.workdir().join(".git");
+        if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()) {
+            anyhow::bail!(
+                "{} is not a folder (a gitfile or a symlink to a separate git directory); {} needs the git directory inside the working tree",
+                dot_git.display(),
+                brand::NAME
+            );
+        }
         let listener = TcpListener::bind(cfg.server.listen)
             .await
             .with_context(|| format!("bind {}", cfg.server.listen))?;
@@ -508,6 +518,48 @@ fn refuse_overlap(req: &Request<Incoming>) -> Option<Response<Body>> {
     })
 }
 
+/// dav-server deletes a folder one visible entry at a time and removes the folder last. A
+/// folder that holds entries WebDAV never shows (a symlink or a `.git` lookalike, which only
+/// a person can put there) cannot be removed at the end, so the request would fail after
+/// everything else in it had been deleted and committed. Refuse such a DELETE before it
+/// starts, and a COPY or MOVE that would first delete such a folder as its destination.
+async fn refuse_hidden_entries(ctx: &Ctx, req: &Request<Incoming>) -> Option<Response<Body>> {
+    let path = match req.method().as_str() {
+        "DELETE" => req.uri().path().to_string(),
+        "COPY" | "MOVE" => {
+            let overwrite = req.headers().get("overwrite").map(|v| v.as_bytes());
+            if overwrite.is_some_and(|v| v.eq_ignore_ascii_case(b"F")) {
+                return None;
+            }
+            destination_path(req.headers().get("destination")?.to_str().ok()?)?
+        }
+        _ => return None,
+    };
+    let segments = dav_segments(&path)?;
+    let root = ctx.repo.workdir().to_path_buf();
+    let hidden = tokio::task::spawn_blocking(move || {
+        use std::os::unix::ffi::OsStrExt;
+        let mut dir = root;
+        for segment in &segments {
+            dir.push(std::ffi::OsStr::from_bytes(segment));
+            // a symlink on the way is refused by the filesystem anyway; do not walk it
+            match std::fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() => {}
+                _ => return false,
+            }
+        }
+        crate::davfs::holds_hidden_entries(&dir)
+    })
+    .await
+    .unwrap_or(false);
+    hidden.then(|| {
+        text_response(
+            StatusCode::FORBIDDEN,
+            "the folder holds a symlink or a .git lookalike, which WebDAV cannot remove; remove it on the server first\n",
+        )
+    })
+}
+
 /// `dav-server` writes `<D:getetag>` without the quotes RFC 4918 requires (its `ETag`
 /// header has them). Strict clients treat an unquoted value as weak and refuse to
 /// overwrite or delete on it, so quote every plain value.
@@ -673,6 +725,9 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         if foreign != ForeignState::None {
             return busy_response("the repository is being worked on; try again shortly\n");
         }
+        if let Some(refused) = refuse_hidden_entries(ctx, &req).await {
+            return refused;
+        }
     }
 
     if matches!(req.method().as_str(), "PUT" | "COPY" | "MKCOL" | "PATCH")
@@ -708,6 +763,11 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
     }
 
     let propfind = req.method().as_str() == "PROPFIND";
+    let create_only = upload
+        && req
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v.as_bytes().trim_ascii() == b"*");
     let wrong_length = Arc::new(AtomicBool::new(false));
     let (parts, body) = req.into_parts();
     let body = ExactLength {
@@ -726,6 +786,12 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         res.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
         return res;
+    }
+    if create_only && res.status() == StatusCode::METHOD_NOT_ALLOWED {
+        // A create-only upload whose file appeared while it was being sent fails in the
+        // filesystem with "exists", which dav-server reports as 405. The precondition
+        // failed, as it would have if the file had existed from the start.
+        *res.status_mut() = StatusCode::PRECONDITION_FAILED;
     }
     if propfind && res.status().as_u16() == 207 {
         res = quote_getetags(res, MAX_PROPFIND_RESPONSE).await;
