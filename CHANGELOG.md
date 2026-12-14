@@ -4,7 +4,85 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+Fixes from a full code review of 1.0.2 (issues #30 to #57).
+
+### Data safety
+
 - **A COPY, MOVE or DELETE aimed at the root or at a folder containing the source no longer empties the tree** (#30). `dav-server` deletes an existing destination before it asks the file system to copy or move, and empties a folder before it removes the folder itself, so davlog's own refusal came too late. `DELETE /`, a COPY or MOVE to `/`, and `MOVE /d/x.md` to `/d` each deleted and committed every file under the target while the client was told the request failed. These requests, and any COPY or MOVE whose source and destination overlap, are now refused with 403 before anything is touched.
+- **A person's rebase or merge is always detected** (#31). The check used to be skipped whenever the server was busy, so some writes got past the 503 and a commit could land on the rebase. The check and the commit now happen together under the repository lock.
+- **A person's `.git/index.lock` is never deleted** (#33). davlog used to delete any lock older than 5 minutes, including one held by `git commit -a` with its editor open. Now it removes only a lock it left itself when it was killed mid-commit, at the next start.
+- **A write is no longer acknowledged as committed when its file could not be staged** (#32), for example when the disk is full or file descriptors run out. The path stays pending and is retried, the request gets an error, and a commit-failure alert is sent until it commits.
+- **A `.gitattributes` written by a client no longer changes what is committed** (#40). Line endings, `$Id$` keywords and filters are applied only as `[git.config]` says, so the history holds the bytes that were uploaded.
+- **Uploads of the wrong length are discarded** (#39). An upload longer or shorter than its declared length used to be committed while the client got 400. An upload with `Content-Range` but no declared length is refused with 411.
+- **A SabreDAV `PATCH` with `X-Update-Range: append` appends** (#38) instead of overwriting the start of the file.
+- **Commits wait while HEAD is off its branch** (#50). If someone switches the repository to another branch or commit while davlog runs, writes get 503 and commits and pushes wait until HEAD is back. davlog refuses to start on a detached HEAD in every mode.
+- **The final commit is made even if the HTTP server task crashed** (#44), and queued alerts are still delivered. A core part that stops unexpectedly now raises an alert.
+- **Changes found on disk at startup go through the normal commit path** (#41), so a failure there is retried and reported.
+- **WebDAV file system hardening** (#52):
+  - ETags include the inode, so quick same-size overwrites are told apart.
+  - COPY, and the renames of PUT and COPY, are flushed to disk.
+  - Two racing create-only uploads (`If-None-Match: *`) give one file and one 412.
+  - Reads no longer follow a symlink swapped in during a request.
+  - Names with control characters or backslashes can no longer be created.
+  - Moving a folder into itself is 403 instead of 500.
+  - Deleting or overwriting a folder that holds a symlink or `.git` lookalike is refused up front, not done halfway.
+  - The server refuses to start when `.git` is a gitfile or a symlink.
+
+### Security
+
+- **Every response except PDFs, images (not SVG), audio, video and plain text carries `Content-Security-Policy: sandbox`** (#37). Before, `*+xml` files such as Atom and RSS feeds could run script on davlog's origin. Markdown, JSON and unknown types are now sandboxed too.
+- HTTP layer (#51):
+  - A crafted raw path no longer crashes the connection.
+  - The password check no longer leaks the password's length.
+  - The PROPFIND rewrite keeps fewer copies of the listing in memory.
+  - Error bodies are labelled `text/plain`.
+  - The `Server` header no longer includes the version.
+- Credentials in the config are checked more strictly (#48, #53):
+  - The SMTP login is optional, and is refused over plain SMTP unless the relay is on localhost. **Upgrade note:** a `[[notify.email]]` entry with `tls = "none"` and a relay on another host no longer starts with a username and password. Remove them if the relay accepts mail without a login, or switch to `starttls` or `tls`.
+  - A password in `push.url` is refused.
+  - An SSH remote needs `ssh_key` and a `known_hosts`, and is never checked against the home directory's `known_hosts`.
+
+### Alerts
+
+- **Alerts for a full disk, failing commits and a person's rebase or merge repeat once per `rate_limit` while the problem lasts** (#35). A problem that comes back shortly after its recovery is reported once the flap guard ends; before, it could go unreported for good.
+- `/readyz` no longer reports "pushes are failing" forever after a divergence (#36).
+- A notifier that panics no longer loses every later alert.
+- A person's rebase is logged when it starts and ends, not every second.
+
+### Startup, shutdown and configuration
+
+- **Signal handlers are installed before startup** (#43), so a stop request during startup shuts davlog down cleanly instead of killing it mid-commit. A second signal exits at once.
+- **Shutdown has one shared deadline** (#46). Background tasks stop and notifiers drain in parallel. The compose files give davlog 60 seconds to stop, and the README gives `--stop-timeout 60` for `docker run`.
+- **The config is checked more strictly at startup** (#42, #53, #54). These now exit with code 2:
+  - a commit author git can't use;
+  - an invalid push branch or remote name;
+  - `include` keys in `[git.config]`;
+  - secret files inside `repo_path`;
+  - a zero `notify.rate_limit`;
+  - `DAVLOG_SMTP_PASSWORD` with several email entries that need it.
+
+  Secrets from environment variables lose a trailing line ending. `DAVLOG_PASSWORD` overriding `auth.password_hash` is logged.
+- **Unknown command-line arguments exit with code 2** (#54). `hash-password` prompts on a terminal without echoing the password, and `maintain-worker` logs its warnings.
+- **The first-start question offers only answers that can work** (#45). `clone` is offered only for an empty directory. An `init` answer is remembered, so a repository with unrelated history no longer asks on every start. Checking the remote no longer writes refs, so `abort` leaves the repository as it was.
+- Background tasks start only after the port is bound (#54). While commits are failing, uploads get the error at once instead of each starting another attempt.
+
+### Repository upkeep and pushing
+
+- **Disk space from replaced packs is freed right after a repack** (#34). Before, the server kept the deleted packs open until it restarted.
+- Maintenance does not run while a person has a rebase, merge, lock or `git gc` in progress, and never deletes a pack that has no index yet (#53).
+- The divergence check no longer holds up commits while it walks the history (#49).
+
+### Packaging and CI
+
+- Release images move `:latest` only for the highest full release, are built only from commits on `main`, and carry SLSA provenance, an SBOM and a cosign keyless signature (#47, #55).
+- GitHub Actions are pinned by commit SHA, and workflow permissions are set per job (#55).
+- The Caddyfile logs client IPs for fail2ban, and the README creates secret files with mode 0400 (#55).
+
+### Internal
+
+- Request methods are classified in one place (#56).
+- The project name comes from the brand constants everywhere (#56).
+- The repack worker program can no longer be chosen through `DAVLOG_WORKER_EXE`, which was meant only for tests (#56).
 
 ## 1.0.2 - 2026-11-26
 

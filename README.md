@@ -242,6 +242,7 @@ Alerts go out once, then at most once per `notify.rate_limit` (24 hours) while t
 - Default `per_request`: each write is committed as it finishes, and the response waits for the commit.
 - Writes that arrive during a commit are committed together.
 - `debounce` waits for a quiet period; `interval` commits on a timer.
+- On shutdown davlog commits anything still pending, but does not push. With `[push]` configured, those commits reach the remote on the first push after the next start.
 
 ## Performance
 
