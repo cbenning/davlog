@@ -285,35 +285,62 @@ impl Repo {
         index.read(false)?;
         let mut outcome = CommitOutcome::default();
         for path in paths {
-            let path = path.as_ref();
-            match stage_with_retry(&repo, &mut index, &self.inner.workdir, path) {
-                Ok(()) => {}
-                Err(Unstaged::Changing(e)) => {
-                    warn!(path, error = %format!("{e:#}"), "left for the next commit: it kept changing while being staged");
-                    outcome.changing.push(path.to_string());
-                }
-                Err(Unstaged::Failed(e)) => {
-                    // One unreadable file must not block every other change from being
-                    // committed, but it is reported, not dropped.
-                    let error = format!("{e:#}");
-                    warn!(path, %error, "a path could not be staged");
-                    outcome.failed.push((path.to_string(), error));
-                }
-            }
+            stage_entry(
+                &repo,
+                &mut index,
+                &self.inner.workdir,
+                path.as_ref(),
+                Requested::ByName,
+                &mut outcome,
+            );
         }
         outcome.oid = self.finish_commit(&repo, &mut index, message, author)?;
         Ok(outcome)
     }
 
-    /// Stage everything in the working tree and commit. Returns `None` when clean.
-    pub fn commit_all(&self, message: &str, author: &Signature<'_>) -> Result<Option<Oid>> {
+    /// Stage everything in the working tree that differs from HEAD (new, changed and
+    /// deleted files; ignored files excluded) and commit what could be staged. Like
+    /// `commit_paths`, a path that cannot be staged is listed in the outcome instead of
+    /// failing the commit: one unreadable file must not hold up everything else.
+    pub fn commit_all(&self, message: &str, author: &Signature<'_>) -> Result<CommitOutcome> {
         let repo = self.lock();
         self.ensure_no_foreign_state()?;
         let mut index = repo.index()?;
         index.read(true)?; // see commit_paths
-        index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
-        index.update_all(["*"], None)?;
-        self.finish_commit(&repo, &mut index, message, author)
+        let workdir = &self.inner.workdir;
+        // Each top-level entry on disk, and each one the index knows (for deletions), is
+        // staged on its own, so a failure is narrowed down to the paths it concerns.
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(workdir).context("list the working tree")? {
+            let name = entry.context("list the working tree")?.file_name();
+            match name.into_string() {
+                Ok(name) if name != ".git" => {
+                    names.insert(name);
+                }
+                Ok(_) => {}
+                Err(name) => warn!(?name, "not committing: the name is not valid UTF-8"),
+            }
+        }
+        for entry in index.iter() {
+            if let Ok(path) = String::from_utf8(entry.path)
+                && let Some(top) = path.split('/').next()
+            {
+                names.insert(top.to_string());
+            }
+        }
+        let mut outcome = CommitOutcome::default();
+        for name in &names {
+            stage_entry(
+                &repo,
+                &mut index,
+                workdir,
+                name,
+                Requested::AsPartOfTree,
+                &mut outcome,
+            );
+        }
+        outcome.oid = self.finish_commit(&repo, &mut index, message, author)?;
+        Ok(outcome)
     }
 
     /// Fail with `ForeignStateError` if a person has git state in `.git`. Call with the
@@ -561,6 +588,73 @@ fn fingerprint(path: &Path) -> Option<(u64, u64, u64, i64, i64, i64, i64)> {
     })
 }
 
+/// Whether a path was named by a request or found while staging the whole tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Requested {
+    ByName,
+    AsPartOfTree,
+}
+
+/// Stage one path into `index`, recording in `outcome` what could not be staged. A folder
+/// that fails as a whole (one unreadable file in it makes libgit2 give up on all of it) is
+/// staged entry by entry instead, so only the paths that really fail are left out.
+fn stage_entry(
+    repo: &Repository,
+    index: &mut git2::Index,
+    workdir: &Path,
+    rel: &str,
+    requested: Requested,
+    outcome: &mut CommitOutcome,
+) {
+    let metadata = std::fs::symlink_metadata(workdir.join(rel));
+    let is_dir = metadata.as_ref().is_ok_and(std::fs::Metadata::is_dir);
+    if requested == Requested::AsPartOfTree
+        && metadata.is_ok()
+        && !is_dir
+        && index.get_path(Path::new(rel), 0).is_none()
+        && repo.is_path_ignored(rel).unwrap_or(false)
+    {
+        // ignored and not tracked: not part of the tree (and not worth a warning each time)
+        return;
+    }
+    match stage_with_retry(repo, index, workdir, rel) {
+        Ok(()) => {}
+        Err(Unstaged::Changing(e)) => {
+            warn!(path = rel, error = %format!("{e:#}"), "left for the next commit: it kept changing while being staged");
+            outcome.changing.push(rel.to_string());
+        }
+        Err(Unstaged::Failed(e)) => {
+            if is_dir && let Ok(entries) = std::fs::read_dir(workdir.join(rel)) {
+                let children: Vec<String> = entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    // a nested repository is staged as a whole or not at all
+                    .filter(|name| name != ".git")
+                    .map(|name| format!("{}/{name}", rel.trim_end_matches('/')))
+                    .collect();
+                for child in children {
+                    stage_entry(
+                        repo,
+                        index,
+                        workdir,
+                        &child,
+                        Requested::AsPartOfTree,
+                        outcome,
+                    );
+                }
+                if let Err(e) = remove_missing_under(index, workdir, rel) {
+                    outcome.failed.push((rel.to_string(), format!("{e:#}")));
+                }
+                return;
+            }
+            // One unreadable file must not block every other change from being committed,
+            // but it is reported, not dropped.
+            let error = format!("{e:#}");
+            warn!(path = rel, %error, "a path could not be staged");
+            outcome.failed.push((rel.to_string(), error));
+        }
+    }
+}
+
 /// Stage a path, trying again a few times if it changes underneath us. The retries do not
 /// wait: this runs under the repo mutex, which every commit and request check needs. A path
 /// that is still changing is left to the committer, which looks at it again shortly.
@@ -610,7 +704,14 @@ fn stage_path(repo: &Repository, index: &mut git2::Index, workdir: &Path, rel: &
                 index.add_path(Path::new(rel))?;
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // NotADirectory: a folder on the way is now a file (DELETE /a then PUT /a), so the
+        // path is gone just the same
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
             let _ = index.remove_path(Path::new(rel));
             remove_missing_under(index, workdir, rel)?;
         }

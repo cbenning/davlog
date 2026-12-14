@@ -347,7 +347,8 @@ async fn a_failed_commit_of_the_whole_tree_is_retried_and_recovers() {
     assert!(f.status.snapshot().commit_failing);
     set_objects_readonly(f.dir.path(), false);
 
-    tokio::time::advance(Duration::from_secs(6)).await;
+    // what the whole tree could not commit is retried on a slower timer
+    tokio::time::advance(Duration::from_secs(61)).await;
     wait_until(|| head_paths(&f.repo) == vec!["left-behind.md"]).await;
     wait_until(|| !f.status.snapshot().commit_failing).await;
     assert!(f.status.snapshot().last_commit_unix.is_some());
@@ -398,11 +399,11 @@ fn head_message(repo: &Repo) -> String {
     })
 }
 
-/// While commits fail, a request that waits for its commit is answered with the failure at
-/// once instead of starting another attempt: during a long outage each request would
-/// otherwise re-stage every pending path. The retry still comes after the backoff.
+/// While commits fail for every path (here: the object store is read-only), each write is
+/// told so; none is acknowledged before its change is committed. Once the problem clears,
+/// the retry commits everything.
 #[tokio::test(start_paused = true)]
-async fn flushes_during_the_failure_backoff_do_not_retry_the_commit() {
+async fn writes_while_every_commit_fails_get_an_error_and_are_committed_later() {
     let f = fixture(CommitMode::PerRequest);
     set_objects_readonly(f.dir.path(), true);
     put(&f, "a.md");
@@ -412,13 +413,72 @@ async fn flushes_during_the_failure_backoff_do_not_retry_the_commit() {
         let result = f.committer.flush().await;
         assert!(result.is_err(), "commits are failing: {result:?}");
     }
-    settle().await;
-    assert_eq!(f.sink.count(), 1, "one attempt, not one per request");
-
     set_objects_readonly(f.dir.path(), false);
     tokio::time::advance(Duration::from_secs(6)).await;
     wait_until(|| head_paths(&f.repo).len() == 21).await;
     f.committer.flush().await.unwrap();
+}
+
+/// One path that keeps failing must not turn every later write into an error, and must not
+/// be staged again for each of them: its own request was told, the alert stays up, and it
+/// is retried on the backoff timer only.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_keeps_failing_does_not_fail_later_writes_to_other_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(CommitMode::PerRequest);
+    put(&f, "bad.md");
+    let bad = f.dir.path().join("bad.md");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let own = f.committer.flush().await;
+    assert!(
+        own.as_ref().is_err_and(|e| e.0.contains("bad.md")),
+        "its own request is told: {own:?}"
+    );
+    // a while later, the file is still unreadable
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    let alerts = f.sink.count();
+    for i in 0..20 {
+        put(&f, &format!("f{i:02}.md"));
+        f.committer
+            .flush()
+            .await
+            .unwrap_or_else(|e| panic!("f{i:02}.md was committed, yet: {e}"));
+    }
+    settle().await;
+    assert_eq!(
+        f.sink.count(),
+        alerts,
+        "the failing path was not retried for each write"
+    );
+    let paths = head_paths(&f.repo);
+    assert_eq!(paths.len(), 20, "{paths:?}");
+    assert!(!paths.contains(&"bad.md".to_string()));
+    assert!(f.status.snapshot().commit_failing, "still failing");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    wait_until(|| head_paths(&f.repo).len() == 21).await;
+    wait_until(|| !f.status.snapshot().commit_failing).await;
+}
+
+/// A file in the working tree that the server cannot read, and that no request touched,
+/// must not stop recorded changes from being committed (the whole-tree commit at startup
+/// used to take precedence and fail forever), nor fail the final commit.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_file_left_in_the_tree_does_not_stop_recorded_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(CommitMode::PerRequest);
+    write(f.dir.path(), "root-owned.md", b"secret");
+    let bad = f.dir.path().join("root-owned.md");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(f.committer.commit_all("at startup").await.is_err());
+    put(&f, "a.md");
+    let result = f.committer.flush().await;
+    let shutdown = f.committer.shutdown().await;
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+    result.unwrap();
+    assert_eq!(head_paths(&f.repo), vec!["a.md"]);
+    shutdown.unwrap();
 }
 
 /// The same change recorded again and again (a client retrying an upload while commits fail)

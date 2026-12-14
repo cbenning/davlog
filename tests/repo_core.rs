@@ -202,12 +202,12 @@ fn commit_all_commits_everything_and_skips_when_clean() {
     let (dir, repo) = temp_repo("main");
     write(dir.path(), "a.md", b"a");
     write(dir.path(), "d/b.md", b"b");
-    assert!(repo.commit_all("all", &sig()).unwrap().is_some());
+    assert!(repo.commit_all("all", &sig()).unwrap().oid.is_some());
     assert_eq!(head_paths(&repo), vec!["a.md", "d/b.md"]);
     assert!(!repo.is_dirty().unwrap());
-    assert!(repo.commit_all("again", &sig()).unwrap().is_none());
+    assert!(repo.commit_all("again", &sig()).unwrap().oid.is_none());
     std::fs::remove_file(dir.path().join("a.md")).unwrap();
-    assert!(repo.commit_all("rm", &sig()).unwrap().is_some());
+    assert!(repo.commit_all("rm", &sig()).unwrap().oid.is_some());
     assert_eq!(head_paths(&repo), vec!["d/b.md"]);
 }
 
@@ -851,4 +851,119 @@ fn head_moved_off_the_required_branch_counts_as_a_person_working() {
     assert_eq!(fix_tip, local_tip(&repo), "the other branch is untouched");
     repo.commit_paths(&s(&["b.md"]), "b", &sig()).unwrap();
     assert_eq!(head_paths(&repo), vec!["a.md", "b.md"]);
+}
+
+fn unreadable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+fn readable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// A file the server cannot read (a person's root-owned file, say) must not stop the rest of
+/// the working tree from being committed. It is reported by path, not as a failed commit.
+#[test]
+fn the_whole_tree_commit_skips_an_unreadable_file_and_commits_the_rest() {
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "a.md", b"a");
+    write(dir.path(), "d/b.md", b"b");
+    write(dir.path(), "d/bad.md", b"secret");
+    write(dir.path(), "d/e/c.md", b"c");
+    let bad = dir.path().join("d/bad.md");
+    unreadable(&bad);
+    let outcome = repo.commit_all("all", &sig());
+    readable(&bad);
+    assert_eq!(head_paths(&repo), vec!["a.md", "d/b.md", "d/e/c.md"]);
+    let outcome = outcome.unwrap();
+    let failed: Vec<&str> = outcome.failed.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(failed, vec!["d/bad.md"]);
+    assert!(outcome.changing.is_empty(), "{outcome:?}");
+}
+
+/// The same for a recorded folder (a MOVE of a folder holding such a file): the rest of the
+/// folder is committed, and only the unreadable file is reported.
+#[test]
+fn a_recorded_folder_with_an_unreadable_file_commits_the_rest_of_it() {
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "d/b.md", b"b");
+    write(dir.path(), "d/bad.md", b"secret");
+    let bad = dir.path().join("d/bad.md");
+    unreadable(&bad);
+    let outcome = repo.commit_paths(&s(&["d"]), "move", &sig());
+    readable(&bad);
+    assert_eq!(head_paths(&repo), vec!["d/b.md"]);
+    let failed: Vec<String> = outcome
+        .unwrap()
+        .failed
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(failed, vec!["d/bad.md"]);
+}
+
+/// DELETE /a then PUT /a (now a file) in one batch: `a/b.md` is gone because its folder is
+/// now a file. Looking it up fails with ENOTDIR, which is a deletion, not an error.
+#[test]
+fn a_path_under_a_folder_that_became_a_file_is_a_deletion() {
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "a/b.md", b"b");
+    repo.commit_paths(&s(&["a/b.md"]), "seed", &sig()).unwrap();
+    std::fs::remove_dir_all(dir.path().join("a")).unwrap();
+    write(dir.path(), "a", b"now a file");
+    let outcome = repo
+        .commit_paths(&s(&["a/b.md", "a"]), "replace", &sig())
+        .unwrap();
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(head_paths(&repo), vec!["a"]);
+}
+
+/// Requests change files while the whole tree is being committed (the monitor asks for it
+/// when a person's rebase ends, during live traffic). That must not fail the commit.
+#[test]
+fn committing_the_whole_tree_while_files_change_still_succeeds() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (dir, repo) = temp_repo("main");
+    for i in 0..30 {
+        write(dir.path(), &format!("d/f{i}.md"), b"start");
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (root, stop) = (dir.path().to_path_buf(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let path = root.join(format!("d/f{}.md", n % 30));
+                if n.is_multiple_of(3) {
+                    let _ = std::fs::remove_file(&path);
+                } else {
+                    let temp = root.join(format!("d/.tmp{n}"));
+                    if std::fs::write(&temp, format!("v{n}")).is_ok() {
+                        let _ = std::fs::rename(&temp, &path);
+                    }
+                }
+                n += 1;
+            }
+        })
+    };
+    let mut failures = Vec::new();
+    for round in 0..150 {
+        match repo.commit_all(&format!("round {round}"), &sig()) {
+            Ok(outcome) if outcome.failed.is_empty() => {}
+            Ok(outcome) => failures.push(format!("{:?}", outcome.failed)),
+            Err(e) => failures.push(format!("{e:#}")),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    churn.join().unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} commits failed, first: {}",
+        failures.len(),
+        failures[0]
+    );
 }
