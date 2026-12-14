@@ -884,3 +884,35 @@ async fn changes_left_on_disk_are_committed_once_a_lock_clears() {
     wait_until(|| head_paths(&repo) == vec!["orphan.md"]).await;
     app.shutdown().await.unwrap();
 }
+
+/// A file the server cannot read in the data directory (owned by root, say) must not stop
+/// uploads from being committed, nor make them or the shutdown fail.
+#[tokio::test]
+async fn an_unreadable_file_in_the_tree_does_not_stop_uploads() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    setup();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "root-owned.md", b"secret");
+    let bad = dir.path().join("root-owned.md");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+    let r = req("PUT", url(&app, "/a.md"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let committed = head_paths(&repo);
+    let shutdown = app.shutdown().await;
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(status.is_success(), "{status}");
+    assert_eq!(committed, vec!["a.md"]);
+    shutdown.unwrap();
+    assert!(
+        n.kinds().contains(&EventKind::CommitFailed),
+        "the unreadable file is reported: {:?}",
+        n.kinds()
+    );
+}
