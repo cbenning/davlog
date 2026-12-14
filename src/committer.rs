@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 use crate::change::{Change, ChangeSink, Op};
 use crate::config::{CommitConfig, CommitMode};
 use crate::notify::{AlertSink, Event, EventKind, Severity};
-use crate::repo::{ForeignState, ForeignStateError, Repo};
+use crate::repo::{CommitOutcome, ForeignState, ForeignStateError, Repo};
 use crate::status::Status;
 
 const BODY_LINE_LIMIT: usize = 50;
@@ -22,6 +22,8 @@ const BODY_LINE_LIMIT: usize = 50;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
 /// How long to wait before retrying while a person has rebase/merge state in `.git`.
 const RETRY_AFTER_FOREIGN: Duration = Duration::from_secs(1);
+/// How long to wait before looking again at a path that kept changing while being staged.
+const RETRY_AFTER_CHANGING: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -246,7 +248,7 @@ impl Actor {
         .await;
 
         let result = match outcome {
-            Ok(Ok(oid)) => Ok(oid),
+            Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(e)) => {
                 // The repository checks again under its lock, so a rebase that started
                 // after the check above is caught there and is not a commit failure.
@@ -258,49 +260,90 @@ impl Actor {
             }
             Err(e) => Err(format!("commit task failed: {e}")),
         };
-        match result {
-            Ok(oid) => {
-                if let Some(oid) = oid {
-                    let short = &oid.to_string()[..7];
-                    info!(oid = %short, "committed {}", log_summary(&self.pending));
-                    self.status.set_last_commit(SystemTime::now());
-                }
-                self.pending.clear();
-                self.paths.clear();
-                self.first_at = None;
-                self.last_at = None;
-                self.blocked_until = None;
-                self.status.set_commit_failing(false);
-                if self.failing {
-                    self.failing = false;
-                    self.alerts.alert(Event::new(
-                        EventKind::Recovered(Box::new(EventKind::CommitFailed)),
-                        Severity::Recovered,
-                        "commits are working again",
-                        "The pending changes were committed.",
-                    ));
-                }
-                self.reply_waiters(Ok(()));
-            }
+        let outcome = match result {
+            Ok(outcome) => outcome,
             Err(message) => {
-                error!(error = %message, "commit failed");
-                self.blocked_until = Some(Instant::now() + RETRY_AFTER_FAILURE);
-                self.status.set_commit_failing(true);
-                if !self.failing {
-                    self.failing = true;
-                    self.alerts.alert(Event::new(
-                        EventKind::CommitFailed,
-                        Severity::Error,
-                        "commit failed",
-                        format!(
-                            "Changes are on disk but not committed yet; the server retries every {} s.\n{message}",
-                            RETRY_AFTER_FAILURE.as_secs()
-                        ),
-                    ));
-                }
-                self.reply_waiters(Err(CommitError(message)));
+                self.on_failure(message);
+                return;
             }
+        };
+        if let Some(oid) = outcome.oid {
+            let short = &oid.to_string()[..7];
+            info!(oid = %short, "committed {}", log_summary(&self.pending));
+            self.status.set_last_commit(SystemTime::now());
         }
+        self.keep_only(&outcome);
+        if !outcome.failed.is_empty() {
+            // The rest was committed, but these paths were not, and nothing will retry them
+            // unless they stay pending. A waiter cannot be told apart by path, so every
+            // waiter hears about it: answering one whose file was not committed with
+            // success is the one thing that must not happen.
+            let list: Vec<String> = outcome
+                .failed
+                .iter()
+                .map(|(path, error)| format!("{path}: {error}"))
+                .collect();
+            self.on_failure(format!(
+                "{} path(s) could not be committed:\n{}",
+                list.len(),
+                list.join("\n")
+            ));
+            return;
+        }
+        self.status.set_commit_failing(false);
+        if self.failing {
+            self.failing = false;
+            self.alerts.alert(Event::new(
+                EventKind::Recovered(Box::new(EventKind::CommitFailed)),
+                Severity::Recovered,
+                "commits are working again",
+                "The pending changes were committed.",
+            ));
+        }
+        // A path that kept changing is being written by another request, which is answered
+        // only after its own commit. Look at it again shortly in any case.
+        self.blocked_until =
+            (!outcome.changing.is_empty()).then(|| Instant::now() + RETRY_AFTER_CHANGING);
+        self.reply_waiters(Ok(()));
+    }
+
+    /// After a commit, keep pending only what it left out.
+    fn keep_only(&mut self, outcome: &CommitOutcome) {
+        if outcome.is_complete() {
+            self.pending.clear();
+            self.paths.clear();
+            self.first_at = None;
+            self.last_at = None;
+            return;
+        }
+        let left: BTreeSet<String> = outcome
+            .changing
+            .iter()
+            .chain(outcome.failed.iter().map(|(path, _)| path))
+            .cloned()
+            .collect();
+        self.pending
+            .retain(|change| change.staged_paths().iter().any(|p| left.contains(*p)));
+        self.paths = left;
+    }
+
+    fn on_failure(&mut self, message: String) {
+        error!(error = %message, "commit failed");
+        self.blocked_until = Some(Instant::now() + RETRY_AFTER_FAILURE);
+        self.status.set_commit_failing(true);
+        if !self.failing {
+            self.failing = true;
+            self.alerts.alert(Event::new(
+                EventKind::CommitFailed,
+                Severity::Error,
+                "commit failed",
+                format!(
+                    "Changes are on disk but not committed yet; the server retries every {} s.\n{message}",
+                    RETRY_AFTER_FAILURE.as_secs()
+                ),
+            ));
+        }
+        self.reply_waiters(Err(CommitError(message)));
     }
 }
 

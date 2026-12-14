@@ -20,7 +20,10 @@ fn init_creates_unborn_branch() {
 fn first_commit_on_unborn_head() {
     let (dir, repo) = temp_repo("main");
     write(dir.path(), "a.md", b"hello");
-    let oid = repo.commit_paths(&s(&["a.md"]), "first", &sig()).unwrap();
+    let oid = repo
+        .commit_paths(&s(&["a.md"]), "first", &sig())
+        .unwrap()
+        .oid;
     assert!(oid.is_some());
     assert_eq!(commit_count(&repo), 1);
     assert_eq!(parent_count_of_head(&repo), 0);
@@ -44,7 +47,7 @@ fn commit_paths_handles_delete() {
     write(dir.path(), "a.md", b"a");
     repo.commit_paths(&s(&["a.md"]), "add", &sig()).unwrap();
     std::fs::remove_file(dir.path().join("a.md")).unwrap();
-    let oid = repo.commit_paths(&s(&["a.md"]), "rm", &sig()).unwrap();
+    let oid = repo.commit_paths(&s(&["a.md"]), "rm", &sig()).unwrap().oid;
     assert!(oid.is_some());
     assert!(head_paths(&repo).is_empty());
 }
@@ -70,7 +73,10 @@ fn identical_content_makes_no_commit() {
     write(dir.path(), "a.md", b"same");
     repo.commit_paths(&s(&["a.md"]), "add", &sig()).unwrap();
     write(dir.path(), "a.md", b"same");
-    let oid = repo.commit_paths(&s(&["a.md"]), "again", &sig()).unwrap();
+    let oid = repo
+        .commit_paths(&s(&["a.md"]), "again", &sig())
+        .unwrap()
+        .oid;
     assert!(oid.is_none());
     assert_eq!(commit_count(&repo), 1);
 }
@@ -82,11 +88,13 @@ fn zero_byte_file_commits_once() {
     assert!(
         repo.commit_paths(&s(&["empty.md"]), "empty", &sig())
             .unwrap()
+            .oid
             .is_some()
     );
     assert!(
         repo.commit_paths(&s(&["empty.md"]), "empty again", &sig())
             .unwrap()
+            .oid
             .is_none()
     );
     assert_eq!(commit_count(&repo), 1);
@@ -100,7 +108,10 @@ fn gitignored_file_is_not_committed() {
     repo.commit_paths(&s(&[".gitignore"]), "ignore", &sig())
         .unwrap();
     write(dir.path(), "a.log", b"noise");
-    let oid = repo.commit_paths(&s(&["a.log"]), "log", &sig()).unwrap();
+    let oid = repo
+        .commit_paths(&s(&["a.log"]), "log", &sig())
+        .unwrap()
+        .oid;
     assert!(oid.is_none());
     assert!(dir.path().join("a.log").exists());
     assert_eq!(head_paths(&repo), vec![".gitignore"]);
@@ -387,7 +398,7 @@ fn legal_but_awkward_linux_filenames_commit() {
         let (dir, repo) = temp_repo("main");
         write(dir.path(), name, b"x");
         match repo.commit_paths(&[name.to_string()], "awkward", &sig()) {
-            Ok(Some(_)) => {}
+            Ok(outcome) if outcome.oid.is_some() && outcome.is_complete() => {}
             other => failed.push(format!("{name:?}: {other:?}")),
         }
     }
@@ -427,7 +438,7 @@ fn a_commit_made_outside_davlog_is_not_undone_by_the_next_davlog_commit() {
 }
 
 #[test]
-fn an_unreadable_file_does_not_block_the_other_paths_in_the_same_commit() {
+fn an_unreadable_file_does_not_block_the_other_paths_and_is_reported() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, repo) = temp_repo("main");
     write(dir.path(), "bad.md", b"secret");
@@ -438,7 +449,7 @@ fn an_unreadable_file_does_not_block_the_other_paths_in_the_same_commit() {
     )
     .unwrap();
 
-    let oid = repo
+    let outcome = repo
         .commit_paths(&s(&["bad.md", "good.md"]), "mixed", &sig())
         .unwrap();
     std::fs::set_permissions(
@@ -446,17 +457,29 @@ fn an_unreadable_file_does_not_block_the_other_paths_in_the_same_commit() {
         std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    assert!(oid.is_some(), "the readable file was committed");
+    assert!(outcome.oid.is_some(), "the readable file was committed");
     assert_eq!(head_paths(&repo), vec!["good.md"]);
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.failed[0].0, "bad.md");
+    assert!(
+        outcome.failed[0]
+            .1
+            .to_lowercase()
+            .contains("permission denied"),
+        "{outcome:?}"
+    );
+    assert!(outcome.changing.is_empty(), "{outcome:?}");
 
-    // once readable again, a later change to it commits normally
-    repo.commit_paths(&s(&["bad.md"]), "now readable", &sig())
+    // once readable again, it commits
+    let outcome = repo
+        .commit_paths(&s(&["bad.md"]), "now readable", &sig())
         .unwrap();
+    assert!(outcome.is_complete());
     assert_eq!(head_paths(&repo), vec!["bad.md", "good.md"]);
 }
 
 #[test]
-fn only_unreadable_paths_is_an_error_not_a_silent_success() {
+fn only_unreadable_paths_commit_nothing_and_report_every_path() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, repo) = temp_repo("main");
     write(dir.path(), "bad.md", b"secret");
@@ -465,13 +488,36 @@ fn only_unreadable_paths_is_an_error_not_a_silent_success() {
         std::fs::Permissions::from_mode(0o000),
     )
     .unwrap();
-    let result = repo.commit_paths(&s(&["bad.md"]), "only bad", &sig());
+    let outcome = repo
+        .commit_paths(&s(&["bad.md"]), "only bad", &sig())
+        .unwrap();
     std::fs::set_permissions(
         dir.path().join("bad.md"),
         std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    assert!(result.is_err(), "{result:?}");
+    assert!(outcome.oid.is_none());
+    assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+    assert_eq!(commit_count(&repo), 0);
+}
+
+/// A file in a directory the server cannot enter fails with an error that is not about the
+/// file changing, so it must be reported, not quietly left behind.
+#[test]
+fn a_path_in_an_unreadable_directory_is_reported_as_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "locked/a.md", b"a");
+    write(dir.path(), "ok.md", b"ok");
+    let locked = dir.path().join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let outcome = repo
+        .commit_paths(&s(&["locked/a.md", "ok.md"]), "x", &sig())
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(head_paths(&repo), vec!["ok.md"]);
+    let failed: Vec<&str> = outcome.failed.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(failed, vec!["locked/a.md"], "{outcome:?}");
 }
 
 #[test]
@@ -544,8 +590,12 @@ fn committing_a_folder_that_changes_underneath_still_succeeds() {
 
     let mut failures = Vec::new();
     for round in 0..150 {
-        if let Err(e) = repo.commit_paths(&s(&["d"]), &format!("round {round}"), &sig()) {
-            failures.push(format!("{e:#}"));
+        match repo.commit_paths(&s(&["d"]), &format!("round {round}"), &sig()) {
+            // a folder that keeps changing is left for the next commit; only a real error
+            // counts as a failure
+            Ok(outcome) if outcome.failed.is_empty() => {}
+            Ok(outcome) => failures.push(format!("{:?}", outcome.failed)),
+            Err(e) => failures.push(format!("{e:#}")),
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -558,7 +608,8 @@ fn committing_a_folder_that_changes_underneath_still_succeeds() {
     );
 
     // once the churn stops, one more commit makes git match the disk exactly
-    repo.commit_paths(&s(&["d"]), "settle", &sig()).unwrap();
+    let settled = repo.commit_paths(&s(&["d"]), "settle", &sig()).unwrap();
+    assert!(settled.is_complete(), "{settled:?}");
     assert!(!repo.is_dirty().unwrap());
 }
 

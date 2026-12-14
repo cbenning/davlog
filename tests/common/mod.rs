@@ -198,6 +198,7 @@ pub fn commit(repo: &Repo, dir: &Path, file: &str, body: &str, msg: &str) {
     write(dir, file, body.as_bytes());
     repo.commit_paths(&[file.to_string()], msg, &sig())
         .unwrap()
+        .oid
         .unwrap();
 }
 
