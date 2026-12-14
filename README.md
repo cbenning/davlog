@@ -233,7 +233,7 @@ Exit codes: 0 clean, 1 error, 2 bad usage or config, 10 needs a bootstrap answer
 | An upload is over `max_file_size` (100 MiB) | Returns `413`. |
 | Uncommitted changes at startup | Commits them, unless a rebase or merge is in progress. |
 | Wrong branch with `[push]` configured | Refuses to start. |
-| A stale `.git/index.lock` (davlog was killed mid-commit) | Removes it once it is 5 minutes old. A fresh one is treated as a person's git command and writes get `503`. |
+| A `.git/index.lock` | If davlog left it when it was killed mid-commit, removes it at the next start. Any other lock is a person's git command, however old (`git commit -a` holds it while the editor is open): writes get `503` and you get an alert. If no git command is running, remove it by hand. |
 
 Alerts go out once, then at most once per `notify.rate_limit` (24 hours) while the problem lasts, with a note when it clears. Email is the only channel so far; another takes one `Notifier` implementation and a config section.
 

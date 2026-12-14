@@ -163,6 +163,9 @@ pub async fn start(
         return Ok(None);
     }
     let repo = bootstrap::apply(&cfg, action)?;
+    // Only now, before anything commits, can a lock this server left when it was killed
+    // be told apart from a person's; a person's lock is never removed.
+    repo.remove_own_stale_index_lock();
     repo.apply_config(&cfg.git)?;
 
     let mut notifiers = options.extra_notifiers;
@@ -308,6 +311,9 @@ async fn commit_dirty_tree(
     match result {
         Ok(Ok(Some(oid))) => info!(%oid, "committed changes found {when}"),
         Ok(Ok(None)) => {}
+        // a person's git command started after the check above; the monitor looks again
+        // once it clears
+        Ok(Err(e)) if e.is::<repo::ForeignStateError>() => {}
         Ok(Err(e)) => {
             warn!(error = %format!("{e:#}"), "could not commit changes found {when}");
             alerts.alert(Event::new(

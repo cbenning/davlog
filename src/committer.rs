@@ -14,7 +14,7 @@ use tracing::{error, info, warn};
 use crate::change::{Change, ChangeSink, Op};
 use crate::config::{CommitConfig, CommitMode};
 use crate::notify::{AlertSink, Event, EventKind, Severity};
-use crate::repo::{ForeignState, Repo};
+use crate::repo::{ForeignState, ForeignStateError, Repo};
 use crate::status::Status;
 
 const BODY_LINE_LIMIT: usize = 50;
@@ -231,12 +231,7 @@ impl Actor {
         let foreign = self.repo.foreign_state();
         self.status.set_foreign_state(foreign);
         if foreign != ForeignState::None {
-            warn!(?foreign, "not committing: a person has git state in .git");
-            self.blocked_until = Some(Instant::now() + RETRY_AFTER_FOREIGN);
-            self.reply_waiters(Err(CommitError(
-                "a rebase, merge or index.lock in .git blocks commits; they resume when it clears"
-                    .into(),
-            )));
+            self.defer_for_foreign_state(foreign);
             return;
         }
 
@@ -252,7 +247,15 @@ impl Actor {
 
         let result = match outcome {
             Ok(Ok(oid)) => Ok(oid),
-            Ok(Err(e)) => Err(format!("{e:#}")),
+            Ok(Err(e)) => {
+                // The repository checks again under its lock, so a rebase that started
+                // after the check above is caught there and is not a commit failure.
+                if let Some(ForeignStateError(state)) = e.downcast_ref::<ForeignStateError>() {
+                    self.defer_for_foreign_state(*state);
+                    return;
+                }
+                Err(format!("{e:#}"))
+            }
             Err(e) => Err(format!("commit task failed: {e}")),
         };
         match result {
@@ -298,6 +301,19 @@ impl Actor {
                 self.reply_waiters(Err(CommitError(message)));
             }
         }
+    }
+}
+
+impl Actor {
+    /// A person has git state in `.git`: keep everything pending and look again shortly.
+    fn defer_for_foreign_state(&mut self, foreign: ForeignState) {
+        self.status.set_foreign_state(foreign);
+        warn!(?foreign, "not committing: a person has git state in .git");
+        self.blocked_until = Some(Instant::now() + RETRY_AFTER_FOREIGN);
+        self.reply_waiters(Err(CommitError(
+            "a rebase, merge or index.lock in .git blocks commits; they resume when it clears"
+                .into(),
+        )));
     }
 }
 

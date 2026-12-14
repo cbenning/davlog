@@ -170,16 +170,155 @@ fn foreign_state_detects_rebase_dir_and_index_lock() {
     assert_eq!(repo.foreign_state(), ForeignState::None);
 }
 
+/// Holding the repo mutex says nothing about who made `.git/index.lock` or a rebase
+/// directory: other checks and commits hold it all the time.
 #[test]
-fn foreign_state_ignores_own_lock() {
+fn foreign_state_is_seen_while_another_thread_holds_the_repo_mutex() {
     let (dir, repo) = temp_repo("main");
-    let other = repo.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            repo.with_repository(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        })
+    };
+    held_rx.recv().unwrap();
+
+    let rebase = dir.path().join(".git/rebase-merge");
+    std::fs::create_dir(&rebase).unwrap();
+    assert_eq!(repo.foreign_state(), ForeignState::RebaseOrMerge);
+    std::fs::remove_dir(&rebase).unwrap();
+
     let lock = dir.path().join(".git/index.lock");
-    repo.with_repository(|_| {
-        std::fs::write(&lock, "").unwrap();
-        assert_eq!(other.foreign_state(), ForeignState::None);
-    });
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(repo.foreign_state(), ForeignState::IndexLock);
     std::fs::remove_file(&lock).unwrap();
+    assert_eq!(repo.foreign_state(), ForeignState::None);
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+/// The server holds `.git/index.lock` itself for a moment in every commit. However often it
+/// is looked at during commits, that is never taken for a person working in the repository.
+#[test]
+fn the_servers_own_index_writes_are_never_taken_for_a_person() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (dir, repo) = temp_repo("main");
+    let done = Arc::new(AtomicBool::new(false));
+    let committer = {
+        let (repo, root, done) = (repo.clone(), dir.path().to_path_buf(), done.clone());
+        std::thread::spawn(move || {
+            for i in 0..300 {
+                write(&root, &format!("f{}.md", i % 10), format!("{i}").as_bytes());
+                repo.commit_paths(&[format!("f{}.md", i % 10)], "c", &sig())
+                    .unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        })
+    };
+    let mut checks = 0u64;
+    let mut seen = Vec::new();
+    while !done.load(Ordering::SeqCst) {
+        let state = repo.foreign_state();
+        if state != ForeignState::None {
+            seen.push(state);
+        }
+        checks += 1;
+    }
+    committer.join().unwrap();
+    assert!(
+        checks > 300,
+        "the check ran alongside the commits ({checks})"
+    );
+    assert!(
+        seen.is_empty(),
+        "{} of {checks} checks saw {:?}",
+        seen.len(),
+        seen.first()
+    );
+}
+
+#[test]
+fn commits_are_refused_while_a_person_has_git_state() {
+    use davlog::repo::ForeignStateError;
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "a.md", b"a");
+    repo.commit_paths(&s(&["a.md"]), "seed", &sig()).unwrap();
+    write(dir.path(), "b.md", b"b");
+
+    for (name, is_dir, expected) in [
+        ("rebase-merge", true, ForeignState::RebaseOrMerge),
+        ("MERGE_HEAD", false, ForeignState::RebaseOrMerge),
+        ("index.lock", false, ForeignState::IndexLock),
+    ] {
+        let path = dir.path().join(".git").join(name);
+        if is_dir {
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            std::fs::write(&path, "x").unwrap();
+        }
+        let err = repo
+            .commit_paths(&s(&["b.md"]), "b", &sig())
+            .expect_err(name);
+        assert_eq!(
+            err.downcast_ref::<ForeignStateError>(),
+            Some(&ForeignStateError(expected)),
+            "{name}: {err:#}"
+        );
+        let err = repo.commit_all("all", &sig()).expect_err(name);
+        assert!(err.is::<ForeignStateError>(), "{name}: {err:#}");
+        assert_eq!(commit_count(&repo), 1, "{name}: nothing was committed");
+        assert!(path.exists(), "{name}: the person's state is untouched");
+        if is_dir {
+            std::fs::remove_dir(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    repo.commit_paths(&s(&["b.md"]), "b", &sig()).unwrap();
+    assert_eq!(head_paths(&repo), vec!["a.md", "b.md"]);
+}
+
+/// The check inside a commit runs under the repo mutex, so a rebase that starts while a
+/// commit waits for the mutex is still seen by that commit.
+#[test]
+fn a_rebase_that_starts_while_a_commit_waits_for_the_mutex_stops_that_commit() {
+    use davlog::repo::ForeignStateError;
+    let (dir, repo) = temp_repo("main");
+    write(dir.path(), "a.md", b"a");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            repo.with_repository(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        })
+    };
+    held_rx.recv().unwrap();
+    let waiting = {
+        let repo = repo.clone();
+        std::thread::spawn(move || repo.commit_paths(&["a.md".to_string()], "a", &sig()))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::create_dir(dir.path().join(".git/rebase-merge")).unwrap();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let err = waiting
+        .join()
+        .unwrap()
+        .expect_err("the commit must not happen");
+    assert!(err.is::<ForeignStateError>(), "{err:#}");
+    assert_eq!(commit_count(&repo), 0);
 }
 
 #[test]
@@ -423,26 +562,30 @@ fn committing_a_folder_that_changes_underneath_still_succeeds() {
     assert!(!repo.is_dirty().unwrap());
 }
 
+fn set_mtime(path: &std::path::Path, ago: std::time::Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// `git commit -a` holds index.lock, unchanged and closed, for as long as the editor is
+/// open. However old it is, a running server must not remove it.
 #[test]
-fn an_old_index_lock_left_by_a_dead_process_is_removed() {
+fn an_old_index_lock_is_never_removed_while_running() {
     let (dir, repo) = temp_repo("main");
     let lock = dir.path().join(".git/index.lock");
     std::fs::write(&lock, "").unwrap();
-    // a lock that has sat for ten minutes: nothing is going to finish writing it
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
-    std::fs::File::options()
-        .write(true)
-        .open(&lock)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    assert_eq!(repo.foreign_state(), ForeignState::None);
-    assert!(!lock.exists(), "the stale lock should have been removed");
-
-    // writes work again
-    write(dir.path(), "a.md", b"hello\n");
-    repo.commit_paths(&["a.md".to_string()], "add a", &sig())
-        .unwrap();
+    set_mtime(&lock, std::time::Duration::from_secs(600));
+    for _ in 0..3 {
+        assert_eq!(repo.foreign_state(), ForeignState::IndexLock);
+    }
+    assert!(lock.exists(), "the person's lock is untouched");
+    write(dir.path(), "a.md", b"a");
+    assert!(repo.commit_paths(&s(&["a.md"]), "a", &sig()).is_err());
+    assert!(lock.exists());
 }
 
 #[test]
@@ -452,4 +595,63 @@ fn a_fresh_index_lock_is_left_alone() {
     std::fs::write(&lock, "").unwrap();
     assert_eq!(repo.foreign_state(), ForeignState::IndexLock);
     assert!(lock.exists());
+}
+
+/// What the server leaves when it is killed while writing the index: the marker it writes
+/// around every index write, then libgit2's lock.
+fn leave_a_lock_as_if_killed_mid_commit(dir: &std::path::Path) -> std::path::PathBuf {
+    let marker = dir.join(".git/davlog-index-write");
+    std::fs::write(&marker, "").unwrap();
+    let lock = dir.join(".git/index.lock");
+    std::fs::write(&lock, "partial index").unwrap();
+    lock
+}
+
+#[test]
+fn a_lock_left_by_a_commit_that_was_killed_is_removed_at_startup() {
+    let (dir, repo) = temp_repo("main");
+    let lock = leave_a_lock_as_if_killed_mid_commit(dir.path());
+    // reopened, as after a restart
+    let repo2 = Repo::open_or_init(dir.path(), "main").unwrap();
+    drop(repo);
+    assert!(repo2.remove_own_stale_index_lock());
+    assert!(!lock.exists());
+    assert!(!dir.path().join(".git/davlog-index-write").exists());
+    assert_eq!(repo2.foreign_state(), ForeignState::None);
+    write(dir.path(), "a.md", b"hello\n");
+    repo2
+        .commit_paths(&["a.md".to_string()], "add a", &sig())
+        .unwrap();
+    assert!(
+        !dir.path().join(".git/davlog-index-write").exists(),
+        "the marker exists only during an index write"
+    );
+}
+
+#[test]
+fn a_persons_lock_survives_startup_however_old() {
+    let (dir, repo) = temp_repo("main");
+    let lock = dir.path().join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    set_mtime(&lock, std::time::Duration::from_secs(3600));
+    assert!(!repo.remove_own_stale_index_lock());
+    assert!(lock.exists());
+    assert_eq!(repo.foreign_state(), ForeignState::IndexLock);
+}
+
+/// A marker left by a crash, and a lock a person made long after it: not ours.
+#[test]
+fn a_lock_made_long_after_a_crash_is_not_taken_for_the_servers() {
+    let (dir, repo) = temp_repo("main");
+    let lock = leave_a_lock_as_if_killed_mid_commit(dir.path());
+    set_mtime(
+        &dir.path().join(".git/davlog-index-write"),
+        std::time::Duration::from_secs(3600),
+    );
+    assert!(!repo.remove_own_stale_index_lock());
+    assert!(lock.exists());
+    assert!(
+        !dir.path().join(".git/davlog-index-write").exists(),
+        "the old marker is cleared so it cannot vouch for a later lock"
+    );
 }

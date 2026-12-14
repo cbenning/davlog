@@ -172,6 +172,116 @@ async fn startup_with_rebase_state_serves_reads_blocks_writes_and_alerts() {
     app.shutdown().await.unwrap();
 }
 
+/// Every write that arrives during a rebase is refused, however many arrive at once: the
+/// check does not depend on whether the repository is busy with something else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writes_during_a_rebase_all_get_503_and_nothing_is_committed() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+    std::fs::create_dir(dir.path().join(".git/rebase-merge")).unwrap();
+    let before = local_tip(&repo);
+
+    let base = url(&app, "");
+    let mut tasks = Vec::new();
+    for i in 0..60 {
+        let base = base.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = reqwest::Client::new();
+            let check = c
+                .get(format!("{base}/readyz"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            let put = c
+                .put(format!("{base}/f{i:02}.md"))
+                .basic_auth("notes", Some("pw"))
+                .body(format!("{i}"))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            (check, put)
+        }));
+    }
+    for t in tasks {
+        let (ready, put) = t.await.unwrap();
+        assert_eq!(put, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ready, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(local_tip(&repo), before, "nothing was committed");
+    for i in 0..60 {
+        assert!(!dir.path().join(format!("f{i:02}.md")).exists());
+    }
+    std::fs::remove_dir(dir.path().join(".git/rebase-merge")).unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lock_left_by_a_commit_that_was_killed_is_removed_at_startup() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    // what a kill during the index write leaves: the marker, then libgit2's lock
+    std::fs::write(dir.path().join(".git/davlog-index-write"), "").unwrap();
+    std::fs::write(dir.path().join(".git/index.lock"), "partial").unwrap();
+    write(dir.path(), "b.md", b"written before the kill");
+
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+    assert!(!dir.path().join(".git/index.lock").exists());
+    assert_eq!(
+        head_paths(&repo),
+        vec!["a.md", "b.md"],
+        "committed at startup"
+    );
+    let r = req("PUT", url(&app, "/c.md"))
+        .body("z")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    app.shutdown().await.unwrap();
+    assert!(n.kinds().is_empty(), "{:?}", n.kinds());
+}
+
+#[tokio::test]
+async fn a_persons_old_index_lock_survives_startup_and_blocks_writes() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::open_or_init(dir.path(), "main").unwrap();
+    write(dir.path(), "a.md", b"x");
+    repo.commit_all("seed", &sig()).unwrap();
+    let lock = dir.path().join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let n = RecordingNotifier::new();
+    let app = started(dir.path(), "", &n).await;
+    let r = req("PUT", url(&app, "/b.md"))
+        .body("z")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    wait_until(|| n.kinds().contains(&EventKind::ForeignGitState)).await;
+    assert!(lock.exists(), "a person's lock is never removed");
+    std::fs::remove_file(&lock).unwrap();
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn graceful_shutdown_flushes_pending_debounced_changes() {
     let dir = tempfile::tempdir().unwrap();

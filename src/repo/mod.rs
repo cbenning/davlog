@@ -3,7 +3,8 @@
 //! async callers wrap them in `spawn_blocking`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Once, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod auth;
@@ -77,6 +78,23 @@ pub enum ForeignState {
     IndexLock,
 }
 
+/// A commit was not made because a person has git state in `.git`. Nothing was changed;
+/// the caller keeps its changes and tries again once the state clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a person has git state in .git ({0:?}); not committing")]
+pub struct ForeignStateError(pub ForeignState);
+
+/// Anything a person leaves half-done: a rebase, a merge, a cherry-pick or revert (and the
+/// sequencer that drives multi-commit ones). The server never creates any of these.
+const IN_PROGRESS_MARKERS: [&str; 6] = [
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "sequencer",
+];
+
 #[derive(Clone)]
 pub struct Repo {
     inner: Arc<Inner>,
@@ -88,6 +106,12 @@ struct Inner {
     gitdir: PathBuf,
     /// Only one maintenance run at a time.
     maintenance: Mutex<()>,
+    /// Counts the server's own index writes, seqlock style: odd while one is in progress.
+    /// libgit2 holds `.git/index.lock` for the moment it writes the index, and
+    /// `foreign_state` must not take that lock for a person's.
+    own_index_writes: AtomicU64,
+    /// File in `.git` that exists while the server writes the index (see `write_index`).
+    own_index_write_marker: PathBuf,
 }
 
 impl Repo {
@@ -110,12 +134,15 @@ impl Repo {
             .context("repository has no working tree")?
             .to_path_buf();
         let gitdir = repo.path().to_path_buf();
+        let own_index_write_marker = gitdir.join(format!("{}-index-write", crate::brand::NAME));
         Ok(Repo {
             inner: Arc::new(Inner {
                 repo: Mutex::new(repo),
                 workdir,
                 gitdir,
                 maintenance: Mutex::new(()),
+                own_index_writes: AtomicU64::new(0),
+                own_index_write_marker,
             }),
         })
     }
@@ -154,6 +181,7 @@ impl Repo {
         author: &Signature<'_>,
     ) -> Result<Option<Oid>> {
         let repo = self.lock();
+        self.ensure_no_foreign_state()?;
         let mut index = repo.index()?;
         // The repository caches its index. A person using git in this directory (the
         // repair flow) changes the one on disk, so reload it when it changed (a forced reload
@@ -183,17 +211,79 @@ impl Repo {
         if failed > 0 && failed == paths.len() {
             bail!("none of the {failed} changed path(s) could be staged; see the log for why");
         }
-        finish_commit(&repo, &mut index, message, author)
+        self.finish_commit(&repo, &mut index, message, author)
     }
 
     /// Stage everything in the working tree and commit. Returns `None` when clean.
     pub fn commit_all(&self, message: &str, author: &Signature<'_>) -> Result<Option<Oid>> {
         let repo = self.lock();
+        self.ensure_no_foreign_state()?;
         let mut index = repo.index()?;
         index.read(true)?; // see commit_paths
         index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
         index.update_all(["*"], None)?;
-        finish_commit(&repo, &mut index, message, author)
+        self.finish_commit(&repo, &mut index, message, author)
+    }
+
+    /// Fail with `ForeignStateError` if a person has git state in `.git`. Call with the
+    /// repo mutex held, so that the check and the commit after it are one step for every
+    /// other caller in this process, and so no index write of our own is in progress: any
+    /// `index.lock` seen here belongs to someone else.
+    fn ensure_no_foreign_state(&self) -> Result<()> {
+        let git = &self.inner.gitdir;
+        let state = if markers_present(git) {
+            ForeignState::RebaseOrMerge
+        } else if git.join("index.lock").exists() {
+            ForeignState::IndexLock
+        } else {
+            return Ok(());
+        };
+        Err(ForeignStateError(state).into())
+    }
+
+    fn finish_commit(
+        &self,
+        repo: &Repository,
+        index: &mut git2::Index,
+        message: &str,
+        author: &Signature<'_>,
+    ) -> Result<Option<Oid>> {
+        self.write_index(index)?;
+        let parent = match repo.head() {
+            Ok(head) => Some(head.peel_to_commit()?),
+            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(e) => return Err(e.into()),
+        };
+        match &parent {
+            Some(p) if p.tree_id() == index.write_tree()? => return Ok(None),
+            None if index.is_empty() => return Ok(None),
+            _ => {}
+        }
+        let tree = repo.find_tree(index.write_tree()?)?;
+        let parents: Vec<&git2::Commit> = parent.iter().collect();
+        let oid = repo.commit(Some("HEAD"), author, author, message, &tree, &parents)?;
+        Ok(Some(oid))
+    }
+
+    /// Write the index to disk, which is the one moment the server holds `.git/index.lock`.
+    /// While it does, `foreign_state` ignores the lock, and a marker file records that the
+    /// lock is ours in case the process is killed before libgit2 removes it.
+    fn write_index(&self, index: &mut git2::Index) -> Result<()> {
+        let marker = &self.inner.own_index_write_marker;
+        // Best effort: without the marker the only loss is that a lock left by a crash
+        // right now is not recognised as ours at the next start.
+        let _ = std::fs::File::create(marker);
+        self.inner.own_index_writes.fetch_add(1, Ordering::SeqCst);
+        let written = index.write();
+        self.inner.own_index_writes.fetch_add(1, Ordering::SeqCst);
+        let _ = std::fs::remove_file(marker);
+        match written {
+            // a person's git command took the lock between our check and this write
+            Err(e) if e.code() == git2::ErrorCode::Locked => {
+                Err(ForeignStateError(ForeignState::IndexLock).into())
+            }
+            other => Ok(other?),
+        }
     }
 
     /// True if the working tree or index differs from HEAD (ignored files excluded).
@@ -228,58 +318,82 @@ impl Repo {
         Ok(Some(UNIX_EPOCH + Duration::from_secs(secs)))
     }
 
-    /// Rebase, merge or index-lock state that a person left in `.git`. If the repo
-    /// mutex is held, the server's own operation is running and the lock is ours.
+    /// Rebase, merge or index-lock state that a person left in `.git`. Never waits for
+    /// the repo mutex: the request path, `/readyz` and the monitors call it often.
+    ///
+    /// The rebase and merge markers are always checked, because the server never creates
+    /// them. An `index.lock` is ignored only while the server is writing the index itself,
+    /// which an explicit counter tracks (holding the mutex does not mean that: most of the
+    /// time it is held for other work, and a person's lock can exist meanwhile).
     pub fn foreign_state(&self) -> ForeignState {
-        let _guard = match self.inner.repo.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) => return ForeignState::None,
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-        };
         let git = &self.inner.gitdir;
-        remove_stale_index_lock(git);
-        // Anything a person leaves half-done: a rebase, a merge, a cherry-pick or revert
-        // (and the sequencer that drives multi-commit ones).
-        if [
-            "rebase-merge",
-            "rebase-apply",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "sequencer",
-        ]
-        .iter()
-        .any(|name| git.join(name).exists())
-        {
-            ForeignState::RebaseOrMerge
-        } else if git.join("index.lock").exists() {
+        if markers_present(git) {
+            return ForeignState::RebaseOrMerge;
+        }
+        // Read the counter on both sides of the look at the lock. If an own write was in
+        // progress at either moment, or one started or ended in between, the lock seen may
+        // be ours; the next check, a moment later, sees a person's lock if there is one.
+        let before = self.inner.own_index_writes.load(Ordering::SeqCst);
+        let locked = git.join("index.lock").exists();
+        let after = self.inner.own_index_writes.load(Ordering::SeqCst);
+        if locked && before.is_multiple_of(2) && before == after {
             ForeignState::IndexLock
         } else {
             ForeignState::None
         }
     }
+
+    /// Run once at startup, before anything commits. If the server was killed while it was
+    /// writing the index, libgit2's `index.lock` is left behind and would block every write
+    /// until removed. The marker written around each index write tells such a lock apart
+    /// from a person's; a person's lock is never removed, whatever its age, because git
+    /// holds it for as long as a commit message editor is open. Returns true if a lock
+    /// was removed.
+    pub fn remove_own_stale_index_lock(&self) -> bool {
+        let git = &self.inner.gitdir;
+        let marker = &self.inner.own_index_write_marker;
+        let Ok(marker_md) = std::fs::metadata(marker) else {
+            return false;
+        };
+        let lock = git.join("index.lock");
+        let ours = match (
+            marker_md.modified(),
+            std::fs::metadata(&lock).and_then(|m| m.modified()),
+        ) {
+            // The lock is created just after the marker and written within moments. A
+            // lock from well outside that window was made by someone else after the crash.
+            (Ok(marked), Ok(locked)) => {
+                locked + OWN_LOCK_SLACK >= marked && locked <= marked + OWN_LOCK_WINDOW
+            }
+            _ => false,
+        };
+        let removed = ours
+            && match std::fs::remove_file(&lock) {
+                Ok(()) => {
+                    warn!(
+                        "removed the .git/index.lock left when the server was stopped mid-commit"
+                    );
+                    true
+                }
+                Err(e) => {
+                    warn!(error = %e, "could not remove the .git/index.lock left by the server");
+                    false
+                }
+            };
+        let _ = std::fs::remove_file(marker);
+        removed
+    }
 }
 
-/// How old an `index.lock` must be before it is taken for a leftover. Git holds it for the
-/// moment it takes to write the index, so one that has sat for minutes belongs to a process
-/// that died, for example this one being killed mid-commit.
-const STALE_LOCK_AGE: Duration = Duration::from_secs(300);
+/// How far before the marker's mtime an own lock's mtime may be (coarse timestamps).
+const OWN_LOCK_SLACK: Duration = Duration::from_secs(2);
+/// How long after the marker was created libgit2 may still have been writing the lock.
+const OWN_LOCK_WINDOW: Duration = Duration::from_secs(60);
 
-fn remove_stale_index_lock(git: &Path) {
-    let lock = git.join("index.lock");
-    let age = std::fs::metadata(&lock)
-        .and_then(|md| md.modified())
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-    if age.is_some_and(|age| age > STALE_LOCK_AGE) {
-        match std::fs::remove_file(&lock) {
-            Ok(()) => warn!(
-                age_secs = age.map_or(0, |a| a.as_secs()),
-                "removed a stale .git/index.lock left by a process that died"
-            ),
-            Err(e) => warn!(error = %e, "could not remove a stale .git/index.lock"),
-        }
-    }
+fn markers_present(git: &Path) -> bool {
+    IN_PROGRESS_MARKERS
+        .iter()
+        .any(|name| git.join(name).exists())
 }
 
 /// A file that vanished or changed while it was being read: other requests are working in
@@ -364,27 +478,4 @@ fn remove_missing_under(index: &mut git2::Index, workdir: &Path, dir: &str) -> R
         index.remove_path(&path)?;
     }
     Ok(())
-}
-
-fn finish_commit(
-    repo: &Repository,
-    index: &mut git2::Index,
-    message: &str,
-    author: &Signature<'_>,
-) -> Result<Option<Oid>> {
-    index.write()?;
-    let parent = match repo.head() {
-        Ok(head) => Some(head.peel_to_commit()?),
-        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
-        Err(e) => return Err(e.into()),
-    };
-    match &parent {
-        Some(p) if p.tree_id() == index.write_tree()? => return Ok(None),
-        None if index.is_empty() => return Ok(None),
-        _ => {}
-    }
-    let tree = repo.find_tree(index.write_tree()?)?;
-    let parents: Vec<&git2::Commit> = parent.iter().collect();
-    let oid = repo.commit(Some("HEAD"), author, author, message, &tree, &parents)?;
-    Ok(Some(oid))
 }
