@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 use crate::change::{Change, ChangeSink, Op};
 use crate::config::{CommitConfig, CommitMode};
 use crate::notify::{AlertSink, Event, EventKind, Severity};
-use crate::repo::{ForeignState, ForeignStateError, Repo};
+use crate::repo::{CommitOutcome, ForeignState, ForeignStateError, Repo};
 use crate::status::Status;
 
 const BODY_LINE_LIMIT: usize = 50;
@@ -226,6 +226,26 @@ struct FlushWaiter {
     tx: Waiter,
     /// A change is waited for while it is pending; once committed it is gone.
     ids: HashSet<u64>,
+}
+
+/// One commit attempt: what is due now.
+struct Attempt {
+    /// When the attempt was planned; retry timers count from here.
+    now: Instant,
+    /// The recorded paths to stage.
+    paths: BTreeSet<String>,
+    /// The recorded changes those paths belong to, for the message.
+    changes: Vec<Change>,
+    /// Set when the whole tree is committed too, with what prompted it.
+    tree_when: Option<String>,
+}
+
+/// Why a commit attempt did not produce an outcome.
+enum Stopped {
+    /// A person's rebase, merge or the like started.
+    ForeignState(ForeignState),
+    /// The commit failed as a whole.
+    Failed(String),
 }
 
 /// A request to commit the whole working tree.
@@ -490,52 +510,79 @@ impl Actor {
         }
     }
 
+    /// Commit what is due: the recorded paths, and the whole tree if it was asked for.
+    /// `force` ignores the retry timers.
     async fn commit_now(&mut self, force: bool) {
+        let Some(attempt) = self.plan_attempt(force) else {
+            self.answer_waiters();
+            return;
+        };
+        if !self.clear_of_foreign_state() {
+            return;
+        }
+        match self.run_commit(&attempt).await {
+            Ok(outcome) => self.apply_outcome(&attempt, outcome),
+            Err(Stopped::ForeignState(state)) => self.defer_for_foreign_state(state),
+            Err(Stopped::Failed(message)) => self.attempt_failed(&attempt, message),
+        }
+    }
+
+    /// What to commit now, or `None` if nothing is due. New changes go in at once; paths
+    /// that failed only when their retry is due, so that one file that keeps failing is
+    /// not staged again for every write. The whole tree stages every path anyway, so then
+    /// all of them are accounted for.
+    fn plan_attempt(&self, force: bool) -> Option<Attempt> {
         let now = Instant::now();
-        let include_tree = self
+        let tree_when = self
             .whole_tree
             .as_ref()
-            .is_some_and(|t| force || t.retry_at.is_none_or(|at| at <= now));
+            .filter(|t| force || t.retry_at.is_none_or(|at| at <= now))
+            .map(|t| t.when.clone());
         let retry_failed = force || self.retry_failed_at.is_none_or(|at| at <= now);
-        // New changes now; paths that failed only when their retry is due, so that one
-        // file that keeps failing is not staged again for every write. The whole tree
-        // stages every path anyway, so then all of them are accounted for.
-        let attempt: BTreeSet<String> = self
+        let paths: BTreeSet<String> = self
             .pending
             .iter()
             .flat_map(|p| p.change.staged_paths())
-            .filter(|path| include_tree || retry_failed || !self.failed.contains_key(*path))
+            .filter(|path| tree_when.is_some() || retry_failed || !self.failed.contains_key(*path))
             .map(str::to_string)
             .collect();
-        if attempt.is_empty() && !include_tree {
-            self.answer_waiters();
-            return;
+        if paths.is_empty() && tree_when.is_none() {
+            return None;
         }
+        let changes = self
+            .pending
+            .iter()
+            .filter(|p| p.change.staged_paths().iter().any(|x| paths.contains(*x)))
+            .map(|p| p.change.clone())
+            .collect();
+        Some(Attempt {
+            now,
+            paths,
+            changes,
+            tree_when,
+        })
+    }
 
+    /// False while a person has a rebase, merge or the like in progress; the commit is
+    /// then deferred.
+    fn clear_of_foreign_state(&mut self) -> bool {
         let foreign = self.repo.foreign_state();
         self.status.set_foreign_state(foreign);
         if foreign != ForeignState::None {
             self.defer_for_foreign_state(foreign);
-            return;
+            return false;
         }
         if self.deferred_for.take().is_some() {
             info!("the person's git state has cleared; committing again");
         }
+        true
+    }
 
-        let changes: Vec<Change> = self
-            .pending
-            .iter()
-            .filter(|p| p.change.staged_paths().iter().any(|x| attempt.contains(*x)))
-            .map(|p| p.change.clone())
-            .collect();
+    /// Make the commit on a blocking thread.
+    async fn run_commit(&self, attempt: &Attempt) -> Result<CommitOutcome, Stopped> {
         let repo = self.repo.clone();
         let (name, email) = (self.cfg.author_name.clone(), self.cfg.author_email.clone());
-        let tree_when = self
-            .whole_tree
-            .as_ref()
-            .filter(|_| include_tree)
-            .map(|t| t.when.clone());
-        let outcome = if let Some(when) = &tree_when {
+        let outcome = if let Some(when) = &attempt.tree_when {
             // The whole tree includes every recorded path, so this covers them too.
             let message = self
                 .cfg
@@ -547,102 +594,47 @@ impl Actor {
             })
             .await
         } else {
-            let message = render_message(&self.cfg.message_template, &changes);
-            let paths: Vec<String> = attempt.iter().cloned().collect();
+            let message = render_message(&self.cfg.message_template, &attempt.changes);
+            let paths: Vec<String> = attempt.paths.iter().cloned().collect();
             tokio::task::spawn_blocking(move || {
                 let sig = Signature::now(&name, &email)?;
                 repo.commit_paths(&paths, &message, &sig)
             })
             .await
         };
+        match outcome {
+            Ok(Ok(outcome)) => Ok(outcome),
+            // The repository checks again under its lock, so a rebase that started after
+            // the check in `clear_of_foreign_state` is caught there and is not a commit
+            // failure.
+            Ok(Err(e)) => match e.downcast_ref::<ForeignStateError>() {
+                Some(ForeignStateError(state)) => Err(Stopped::ForeignState(*state)),
+                None => Err(Stopped::Failed(format!("{e:#}"))),
+            },
+            Err(e) => Err(Stopped::Failed(format!("commit task failed: {e}"))),
+        }
+    }
 
-        let outcome = match outcome {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(e)) => {
-                // The repository checks again under its lock, so a rebase that started
-                // after the check above is caught there and is not a commit failure.
-                if let Some(ForeignStateError(state)) = e.downcast_ref::<ForeignStateError>() {
-                    self.defer_for_foreign_state(*state);
-                    return;
-                }
-                self.attempt_failed(&attempt, include_tree, format!("{e:#}"));
-                return;
-            }
-            Err(e) => {
-                self.attempt_failed(&attempt, include_tree, format!("commit task failed: {e}"));
-                return;
-            }
-        };
+    /// Record what the commit did: log it, sort the paths into committed, failed and still
+    /// changing, settle the whole-tree request, and raise or clear alerts.
+    fn apply_outcome(&mut self, attempt: &Attempt, outcome: CommitOutcome) {
         if let Some(oid) = outcome.oid {
             let short = &oid.to_string()[..7];
-            match &tree_when {
+            match &attempt.tree_when {
                 Some(when) => info!(oid = %short, "committed changes found {when}"),
-                None => info!(oid = %short, "committed {}", log_summary(&changes)),
+                None => info!(oid = %short, "committed {}", log_summary(&attempt.changes)),
             }
             self.status.set_last_commit(SystemTime::now());
         }
-
-        // Sort each recorded path into committed, failed or still changing. The whole-tree
-        // commit reports what it could not stage by file, which may lie inside a recorded
-        // folder or contain a recorded file.
-        let mut newly_failed = false;
-        for path in &attempt {
-            if let Some((leaf, e)) = outcome.failed.iter().find(|(f, _)| related(path, f)) {
-                let reason = if leaf == path {
-                    e.clone()
-                } else {
-                    format!("{leaf}: {e}")
-                };
-                self.failed.insert(path.clone(), reason);
-                self.changing.remove(path);
-                newly_failed = true;
-            } else if outcome.changing.iter().any(|c| related(path, c)) {
-                self.failed.remove(path);
-                self.changing.insert(path.clone());
-            } else {
-                self.failed.remove(path);
-                self.changing.remove(path);
-            }
-        }
-        let (failed, changing) = (&self.failed, &self.changing);
-        self.pending.retain(|p| {
-            p.change.staged_paths().iter().any(|path| {
-                !attempt.contains(*path) || failed.contains_key(*path) || changing.contains(*path)
-            })
-        });
-        if self.pending.is_empty() {
-            self.first_at = None;
-            self.last_at = None;
-        }
-        if include_tree && let Some(mut tree) = self.whole_tree.take() {
-            let result = if outcome.failed.is_empty() {
-                Ok(())
-            } else {
-                newly_failed = true;
-                Err(CommitError(format!(
-                    "not committed: {}",
-                    list_paths(&outcome.failed)
-                )))
-            };
-            for tx in tree.waiters.drain(..) {
-                let _ = tx.send(result.clone());
-            }
-            if !outcome.is_complete() {
-                // Changes found by looking, not recorded, so a path that was changing is
-                // looked at again too, but not as eagerly as a recorded one.
-                let wait = if outcome.failed.is_empty() {
-                    RETRY_AFTER_FAILURE
-                } else {
-                    RETRY_WHOLE_TREE
-                };
-                tree.retry_at = Some(now + wait);
-                tree.failed = outcome.failed.clone();
-                self.whole_tree = Some(tree);
-            }
+        let mut newly_failed = self.sort_paths(&attempt.paths, &outcome);
+        self.drop_settled(&attempt.paths);
+        if attempt.tree_when.is_some() {
+            newly_failed |= self.settle_whole_tree(attempt.now, &outcome);
         }
         // A path that kept changing is being written by another request, which is answered
         // only after its own commit. Look at it again shortly in any case.
         self.blocked = attempt
+            .paths
             .iter()
             .any(|path| self.changing.contains(path))
             .then(|| (Instant::now() + RETRY_AFTER_CHANGING, Backoff::Changing));
@@ -660,15 +652,89 @@ impl Actor {
         self.answer_waiters();
     }
 
+    /// Sort each attempted path into committed, failed or still changing. The whole-tree
+    /// commit reports what it could not stage by file, which may lie inside a recorded
+    /// folder or contain a recorded file. True if a path failed.
+    fn sort_paths(&mut self, paths: &BTreeSet<String>, outcome: &CommitOutcome) -> bool {
+        let mut newly_failed = false;
+        for path in paths {
+            if let Some((leaf, e)) = outcome.failed.iter().find(|(f, _)| related(path, f)) {
+                let reason = if leaf == path {
+                    e.clone()
+                } else {
+                    format!("{leaf}: {e}")
+                };
+                self.failed.insert(path.clone(), reason);
+                self.changing.remove(path);
+                newly_failed = true;
+            } else if outcome.changing.iter().any(|c| related(path, c)) {
+                self.failed.remove(path);
+                self.changing.insert(path.clone());
+            } else {
+                self.failed.remove(path);
+                self.changing.remove(path);
+            }
+        }
+        newly_failed
+    }
+
+    /// Forget the recorded changes that were committed. Failed and changing paths stay.
+    fn drop_settled(&mut self, attempted: &BTreeSet<String>) {
+        let (failed, changing) = (&self.failed, &self.changing);
+        self.pending.retain(|p| {
+            p.change.staged_paths().iter().any(|path| {
+                !attempted.contains(*path) || failed.contains_key(*path) || changing.contains(*path)
+            })
+        });
+        if self.pending.is_empty() {
+            self.first_at = None;
+            self.last_at = None;
+        }
+    }
+
+    /// Answer the whole-tree request, and keep it for another try unless the outcome is
+    /// complete. True if some file could not be staged.
+    fn settle_whole_tree(&mut self, now: Instant, outcome: &CommitOutcome) -> bool {
+        let Some(mut tree) = self.whole_tree.take() else {
+            return false;
+        };
+        let result = if outcome.failed.is_empty() {
+            Ok(())
+        } else {
+            Err(CommitError(format!(
+                "not committed: {}",
+                list_paths(&outcome.failed)
+            )))
+        };
+        for tx in tree.waiters.drain(..) {
+            let _ = tx.send(result.clone());
+        }
+        if !outcome.is_complete() {
+            // Changes found by looking, not recorded, so a path that was changing is
+            // looked at again too, but not as eagerly as a recorded one.
+            let wait = if outcome.failed.is_empty() {
+                RETRY_AFTER_FAILURE
+            } else {
+                RETRY_WHOLE_TREE
+            };
+            tree.retry_at = Some(now + wait);
+            tree.failed = outcome.failed.clone();
+            self.whole_tree = Some(tree);
+        }
+        !outcome.failed.is_empty()
+    }
+
     /// The attempt failed as a whole (no space to write the commit, say): every path in it
     /// failed for the same reason.
-    fn attempt_failed(&mut self, attempt: &BTreeSet<String>, include_tree: bool, message: String) {
-        for path in attempt {
+    fn attempt_failed(&mut self, attempt: &Attempt, message: String) {
+        for path in &attempt.paths {
             self.failed.insert(path.clone(), message.clone());
             self.changing.remove(path);
         }
         self.retry_failed_at = Some(Instant::now() + RETRY_AFTER_FAILURE);
-        if include_tree && let Some(tree) = &mut self.whole_tree {
+        if attempt.tree_when.is_some()
+            && let Some(tree) = &mut self.whole_tree
+        {
             for tx in tree.waiters.drain(..) {
                 let _ = tx.send(Err(CommitError(message.clone())));
             }
