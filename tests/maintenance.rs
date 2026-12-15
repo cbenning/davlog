@@ -287,6 +287,44 @@ fn an_empty_repository_is_fine() {
     assert!(packs(dir.path()).is_empty());
 }
 
+/// A repack killed while it writes its pack leaves `pack_git2_*` behind. Only one that has
+/// not been written to for a while is removed: a fresh one may belong to a repack that is
+/// still working.
+#[test]
+fn a_partial_pack_left_by_a_killed_repack_is_removed_once_stale() {
+    let (dir, repo) = temp_repo("main");
+    commits(&repo, dir.path(), 15);
+    let pack_dir = dir.path().join(".git/objects/pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let age = |name: &str, hours: u64| {
+        let path = pack_dir.join(name);
+        std::fs::write(&path, "partial").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600),
+            )
+            .unwrap();
+        path
+    };
+    let stale = age("pack_git2_0123456789abcdef", 2);
+    let fresh_partial = age("pack_git2_fedcba9876543210", 0);
+    // git's own temporary files are not ours to remove
+    let foreign = age("tmp_pack_AbCdEf", 2);
+    assert!(repo.maintain(&LOW).unwrap().ran);
+    assert!(!stale.exists(), "the stale partial pack is removed");
+    assert!(
+        fresh_partial.exists(),
+        "a recent one may still be written to"
+    );
+    assert!(
+        foreign.exists(),
+        "only libgit2's own partial packs are removed"
+    );
+}
+
 #[test]
 fn stale_verification_directories_are_cleaned_up() {
     let (dir, repo) = temp_repo("main");
