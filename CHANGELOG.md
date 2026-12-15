@@ -87,6 +87,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 - Request methods are classified in one place (#56).
 - The project name comes from the brand constants everywhere (#56).
 - The repack worker program can no longer be chosen through `DAVLOG_WORKER_EXE`, which was meant only for tests (#56).
+- The longest functions and files are split into steps and modules, with no change in behavior: the config (now a `config/` module with one builder per section), the committer's `commit_now`, the server's `route` (now a `server/` module), and the application's `start`.
 
 ## 1.0.2 - 2026-11-26
 
