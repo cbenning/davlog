@@ -56,6 +56,13 @@ pub struct MaintenanceReport {
 
 const PACK_SIDE_FILES: [&str; 5] = [".pack", ".idx", ".rev", ".bitmap", ".mtimes"];
 
+/// The name libgit2 gives the pack it is writing, until the pack is complete.
+const PARTIAL_PACK_PREFIX: &str = "pack_git2_";
+
+/// A partial pack that has not been written to for this long belongs to a repack that is
+/// gone, not one that is still working.
+const PARTIAL_PACK_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 impl Repo {
     /// Repack in this process. Used by tests; the server uses `maintain_isolated`.
     pub fn maintain(&self, limits: &MaintenanceLimits) -> Result<MaintenanceReport> {
@@ -212,6 +219,7 @@ fn maintain_gitdir(gitdir: &Path, limits: &MaintenanceLimits) -> Result<Maintena
     let objects = gitdir.join("objects");
     let pack_dir = objects.join("pack");
     remove_stale_verify_dirs(gitdir);
+    remove_stale_partial_packs(&pack_dir);
 
     // Take the lists of what to delete BEFORE the snapshot of ids: everything in them is
     // then guaranteed to be in the snapshot, while objects and packs that appear later
@@ -394,6 +402,32 @@ fn verify_pack(gitdir: &Path, pack_dir: &Path, base: &str, ids: &[Oid]) -> Resul
     })();
     let _ = std::fs::remove_dir_all(&root);
     result
+}
+
+/// A repack that is killed while it writes its pack (the kernel's out-of-memory killer is
+/// the usual cause) leaves the partial pack behind. git calls it garbage and never removes
+/// it, and after a full repack it can be as large as the repository, so every killed
+/// attempt would cost that much disk until the disk fills.
+fn remove_stale_partial_packs(pack_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(pack_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PARTIAL_PACK_PREFIX)
+        {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|md| md.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > PARTIAL_PACK_STALE));
+        if stale && let Err(e) = std::fs::remove_file(entry.path()) {
+            warn!(error = %e, "could not remove a partial pack left by a repack that was killed");
+        }
+    }
 }
 
 fn remove_stale_verify_dirs(gitdir: &Path) {

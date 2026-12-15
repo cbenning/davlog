@@ -72,6 +72,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 - **Disk space from replaced packs is freed right after a repack** (#34). Before, the server kept the deleted packs open until it restarted.
 - Maintenance does not run while a person has a rebase, merge, lock or `git gc` in progress, and never deletes a pack that has no index yet (#53).
 - The divergence check no longer holds up commits while it walks the history (#49).
+- **A repack that was killed no longer leaves its partial pack on disk.** When the kernel's out-of-memory killer (or anything else) ended the repack process while it wrote its pack, the half-written `pack_git2_*` file stayed in `.git/objects/pack`. git reports it as garbage and never removes it, and after a full repack it can be as large as the repository, so every killed attempt used that much disk again. The next maintenance run now removes such a file once it has not been written to for an hour.
 
 ### Packaging and CI
 
