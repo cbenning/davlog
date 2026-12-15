@@ -86,6 +86,11 @@ pub trait AlertSink: Send + Sync {
 /// Longest a single notifier gets to deliver one event.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How many events one notifier may have waiting. The rate limiter keeps this far from
+/// being reached unless a notifier hangs; then the oldest events stay queued and newer
+/// ones are dropped with a warning, so the queue cannot grow without bound.
+const QUEUE_LIMIT: usize = 64;
+
 /// Longest `Dispatcher::drain` waits, for all notifiers together: one send timeout, and a
 /// little more for the reply.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(SEND_TIMEOUT.as_secs() + 5);
@@ -164,10 +169,10 @@ impl RateLimiter {
 }
 
 /// Fans events out to every notifier without ever blocking the caller. Each notifier
-/// has its own queue and worker, so a slow or hanging one delays only itself.
+/// has its own bounded queue and worker, so a slow or hanging one delays only itself.
 pub struct Dispatcher {
     limiter: std::sync::Mutex<RateLimiter>,
-    workers: Vec<mpsc::UnboundedSender<WorkerMsg>>,
+    workers: Vec<(String, mpsc::Sender<WorkerMsg>)>,
 }
 
 enum WorkerMsg {
@@ -181,7 +186,8 @@ impl Dispatcher {
         let workers = notifiers
             .into_iter()
             .map(|notifier| {
-                let (tx, mut rx) = mpsc::unbounded_channel::<WorkerMsg>();
+                let (tx, mut rx) = mpsc::channel::<WorkerMsg>(QUEUE_LIMIT);
+                let name = notifier.name().to_string();
                 tokio::spawn(async move {
                     while let Some(msg) = rx.recv().await {
                         let event = match msg {
@@ -208,7 +214,7 @@ impl Dispatcher {
                         }
                     }
                 });
-                tx
+                (name, tx)
             })
             .collect();
         Dispatcher {
@@ -231,8 +237,14 @@ impl AlertSink for Dispatcher {
             debug!(kind = event.kind.key(), "alert suppressed by rate limit");
             return;
         }
-        for worker in &self.workers {
-            let _ = worker.send(WorkerMsg::Event(event.clone()));
+        for (name, worker) in &self.workers {
+            if worker.try_send(WorkerMsg::Event(event.clone())).is_err() {
+                warn!(
+                    notifier = name.as_str(),
+                    kind = event.kind.key(),
+                    "the notifier's queue is full or closed; alert dropped"
+                );
+            }
         }
     }
 }
@@ -242,14 +254,14 @@ impl Dispatcher {
     /// Call before exiting so a last alert is not lost. All notifiers are waited for side
     /// by side, for at most `DRAIN_TIMEOUT` in total.
     pub async fn drain(&self) {
-        let waits: Vec<_> = self
-            .workers
-            .iter()
-            .filter_map(|worker| {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                worker.send(WorkerMsg::Sync(tx)).ok().map(|()| rx)
-            })
-            .collect();
+        // Queueing the marker can itself wait, behind a full queue, so it is inside the
+        // deadline too.
+        let waits = self.workers.iter().map(|(_, worker)| async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if worker.send(WorkerMsg::Sync(tx)).await.is_ok() {
+                let _ = rx.await;
+            }
+        });
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, futures_util::future::join_all(waits)).await;
     }
 }
@@ -565,6 +577,24 @@ mod tests {
         let started = Instant::now();
         d.drain().await;
         assert_eq!(started.elapsed(), DRAIN_TIMEOUT);
+    }
+
+    /// A notifier that hangs holds a bounded number of events; the rest are dropped, and
+    /// the caller and the other notifiers are unaffected.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_notifier_has_a_bounded_queue() {
+        let hang = Mock::new("hang", Behaviour::Hang);
+        let good = Mock::new("good", Behaviour::Ok);
+        let d = Dispatcher::spawn(vec![hang, good.clone()], Duration::from_millis(1));
+        let sent = QUEUE_LIMIT * 3;
+        for _ in 0..sent {
+            d.alert(event(EventKind::CommitFailed));
+            // step past the rate limit so that every alert reaches the queues
+            tokio::time::advance(Duration::from_millis(2)).await;
+        }
+        wait_for(|| good.count() == sent).await;
+        let queued = d.workers[0].1.max_capacity() - d.workers[0].1.capacity();
+        assert_eq!(queued, QUEUE_LIMIT, "the queue filled and no more");
     }
 
     #[tokio::test(start_paused = true)]
