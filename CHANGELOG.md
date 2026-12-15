@@ -47,6 +47,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 - **Alerts for a full disk, failing commits and a person's rebase or merge repeat once per `rate_limit` while the problem lasts** (#35). A problem that comes back shortly after its recovery is reported once the flap guard ends; before, it could go unreported for good.
 - `/readyz` no longer reports "pushes are failing" forever after a divergence (#36).
 - A notifier that panics no longer loses every later alert.
+- **A notifier that hangs holds at most 64 queued alerts** (#54). The queue was unbounded; alerts beyond the limit are dropped with a warning in the log.
 - A person's rebase is logged when it starts and ends, not every second.
 
 ### Startup, shutdown and configuration
