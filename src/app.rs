@@ -197,34 +197,106 @@ pub async fn start(
     options: Options,
     terminal: Option<&mut Terminal<'_>>,
 ) -> Result<Option<App>, AppError> {
+    let Some(repo) = prepare_repository(&cfg, options.bootstrap, terminal)? else {
+        return Ok(None);
+    };
+    let dispatcher = start_dispatcher(&cfg, options.extra_notifiers)?;
+    let alerts: Arc<dyn AlertSink> = dispatcher.clone();
+    let status = Arc::new(Status::new());
+    check_branch(&cfg, &repo, &*alerts, &dispatcher).await?;
+
+    // /healthz shows when the last commit was made, also across a restart
+    match repo.head_commit_time() {
+        Ok(Some(at)) => status.set_last_commit(at),
+        Ok(None) => {}
+        Err(e) => warn!(error = %format!("{e:#}"), "could not read the time of the last commit"),
+    }
+
+    let committer = Committer::spawn(
+        repo.clone(),
+        cfg.commit.clone(),
+        status.clone(),
+        alerts.clone(),
+    );
+    // Changes left on disk by a crash. The committer retries this like any other commit
+    // (and after a person's rebase or merge has finished) until it succeeds.
+    if let Err(e) = committer.commit_all("at startup").await {
+        warn!(error = %e, "could not commit the changes found at startup yet; retrying");
+    }
+    // Bind first: if the port is taken, nothing else (a push, a repack) may have started.
+    let server = Server::bind(&cfg, repo.clone(), committer.clone(), status.clone()).await?;
+    let (stop, stop_rx) = watch::channel(false);
+    let tasks = spawn_tasks(
+        &cfg,
+        &repo,
+        &committer,
+        &status,
+        &alerts,
+        server.disk(),
+        &stop_rx,
+    );
+    let addr = server.local_addr();
+    info!(%addr, "{} is serving", brand::NAME);
+    let server = tokio::spawn(server.serve(stopped(stop_rx)));
+
+    Ok(Some(App {
+        addr,
+        stop,
+        server,
+        tasks,
+        committer,
+        dispatcher,
+    }))
+}
+
+/// Find out what is in the repository's folder, settle with the operator what to do about
+/// it, and make the repository ready for commits. `None` means the operator chose `abort`.
+fn prepare_repository(
+    cfg: &Config,
+    answer: Option<Choice>,
+    terminal: Option<&mut Terminal<'_>>,
+) -> Result<Option<Repo>, AppError> {
     repo::isolate_from_user_git_config();
 
-    let situation = bootstrap::inspect(&cfg)?;
-    let action =
-        bootstrap::resolve(situation, options.bootstrap, terminal).map_err(|e| match e {
-            ResolveError::NeedsAnswer(message) => AppError::NeedsAnswer(message),
-            ResolveError::Other(e) => AppError::Other(e),
-        })?;
+    let situation = bootstrap::inspect(cfg)?;
+    let action = bootstrap::resolve(situation, answer, terminal).map_err(|e| match e {
+        ResolveError::NeedsAnswer(message) => AppError::NeedsAnswer(message),
+        ResolveError::Other(e) => AppError::Other(e),
+    })?;
     if action == Action::Abort {
         return Ok(None);
     }
-    let repo = bootstrap::apply(&cfg, action)?;
+    let repo = bootstrap::apply(cfg, action)?;
     // Only now, before anything commits, can a lock this server left when it was killed
     // be told apart from a person's; a person's lock is never removed.
     repo.remove_own_stale_index_lock();
     repo.apply_config(&cfg.git)?;
+    Ok(Some(repo))
+}
 
-    let mut notifiers = options.extra_notifiers;
+/// The notifiers from the config and from the options, behind one rate-limited queue.
+fn start_dispatcher(
+    cfg: &Config,
+    mut notifiers: Vec<Arc<dyn Notifier>>,
+) -> Result<Arc<Dispatcher>, AppError> {
     for email in &cfg.notify.email {
         notifiers.push(Arc::new(EmailNotifier::new(email)?));
     }
-    let dispatcher = Arc::new(Dispatcher::spawn(notifiers, cfg.notify.rate_limit));
-    let alerts: Arc<dyn AlertSink> = dispatcher.clone();
-    let status = Arc::new(Status::new());
+    Ok(Arc::new(Dispatcher::spawn(
+        notifiers,
+        cfg.notify.rate_limit,
+    )))
+}
 
-    // Commits go to the branch HEAD points at, so it must be the right one: the pushed
-    // branch with [push], and without it whatever branch HEAD is on now. A detached HEAD
-    // is refused in both cases, because nothing would keep the commits made on it.
+/// Commits go to the branch HEAD points at, so it must be the right one: the pushed
+/// branch with [push], and without it whatever branch HEAD is on now. A detached HEAD is
+/// refused in both cases, because nothing would keep the commits made on it.
+async fn check_branch(
+    cfg: &Config,
+    repo: &Repo,
+    alerts: &dyn AlertSink,
+    dispatcher: &Dispatcher,
+) -> Result<(), AppError> {
     let head = repo.head_branch()?;
     let problem = match (&cfg.push, &head) {
         (Some(push), _) if head.as_deref() != Some(push.branch.as_str()) => Some(format!(
@@ -253,30 +325,20 @@ pub async fn start(
     if let Some(branch) = &head {
         repo.require_head_on(branch);
     }
+    Ok(())
+}
 
-    // /healthz shows when the last commit was made, also across a restart
-    match repo.head_commit_time() {
-        Ok(Some(at)) => status.set_last_commit(at),
-        Ok(None) => {}
-        Err(e) => warn!(error = %format!("{e:#}"), "could not read the time of the last commit"),
-    }
-
-    let committer = Committer::spawn(
-        repo.clone(),
-        cfg.commit.clone(),
-        status.clone(),
-        alerts.clone(),
-    );
-    // Changes left on disk by a crash. The committer retries this like any other commit
-    // (and after a person's rebase or merge has finished) until it succeeds.
-    if let Err(e) = committer.commit_all("at startup").await {
-        warn!(error = %e, "could not commit the changes found at startup yet; retrying");
-    }
-    // Bind first: if the port is taken, nothing else (a push, a repack) may have started.
-    let server = Server::bind(&cfg, repo.clone(), committer.clone(), status.clone()).await?;
-    let (stop, stop_rx) = watch::channel(false);
+/// The background tasks that run beside the server, by the name used in alerts.
+fn spawn_tasks(
+    cfg: &Config,
+    repo: &Repo,
+    committer: &Committer,
+    status: &Arc<Status>,
+    alerts: &Arc<dyn AlertSink>,
+    disk: Arc<DiskGuard>,
+    stop_rx: &watch::Receiver<bool>,
+) -> Vec<(&'static str, JoinHandle<()>)> {
     let mut tasks = Vec::new();
-
     if let Some(push) = cfg.push.clone() {
         let pusher = Pusher::new(
             repo.clone(),
@@ -301,34 +363,27 @@ pub async fn start(
     tasks.push((
         "git state monitor",
         tokio::spawn(monitor_git_state(
-            repo,
+            repo.clone(),
             committer.clone(),
             status.clone(),
             alerts.clone(),
             stop_rx.clone(),
         )),
     ));
-    let disk = server.disk();
     tasks.push((
         "disk size refresh",
         tokio::spawn(disk.clone().run_refresh(stopped(stop_rx.clone()))),
     ));
     tasks.push((
         "disk monitor",
-        tokio::spawn(monitor_disk(disk, status, alerts.clone(), stop_rx.clone())),
+        tokio::spawn(monitor_disk(
+            disk,
+            status.clone(),
+            alerts.clone(),
+            stop_rx.clone(),
+        )),
     ));
-    let addr = server.local_addr();
-    info!(%addr, "{} is serving", brand::NAME);
-    let server = tokio::spawn(server.serve(stopped(stop_rx)));
-
-    Ok(Some(App {
-        addr,
-        stop,
-        server,
-        tasks,
-        committer,
-        dispatcher,
-    }))
+    tasks
 }
 
 /// Start, wait for `shutdown`, then stop cleanly.

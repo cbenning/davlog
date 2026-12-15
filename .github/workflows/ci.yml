@@ -9,26 +9,116 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
-      # This action has no release tags, so the pin is a commit on its stable branch; the
-      # toolchain itself is still the current stable release.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
-          components: clippy, rustfmt
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev rclone
+      # The compiler, with clippy and rustfmt, is the one rust-toolchain.toml names.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Documentation
+        run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: Test
         run: cargo test --locked
+      # The same binary against a real WebDAV client.
+      - name: Smoke test with rclone
+        run: cargo build --locked && scripts/smoke.sh
+
+  # Rules for the dependency tree. Security advisories are in audit.yml.
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the checkers
+        run: cargo install --locked cargo-deny@0.22.3 cargo-machete@0.10.1
+      - name: Licenses, duplicate versions and sources
+        run: cargo deny --locked check licenses bans sources
+      - name: Unused dependencies
+        run: cargo machete
+
+  typos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install typos
+        run: cargo install --locked typos-cli@1.53.0
+      - name: Spelling
+        run: typos
+
+  # The workflow files themselves.
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint
+        run: |
+          curl -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+      - name: Workflow syntax and shell scripts
+        run: ./actionlint
+      - name: Workflow security
+        run: pipx run zizmor==1.33.1 --offline .github/workflows
+      - name: Shell scripts
+        run: shellcheck --severity=warning scripts/*.sh
+
+  # The Dockerfile, the Compose files and the image they build.
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install hadolint
+        run: |
+          curl -fsSL -o hadolint https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64
+          echo "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244  hadolint" | sha256sum --check
+          chmod +x hadolint
+      - name: Dockerfile
+        run: ./hadolint Dockerfile
+      - name: Compose files
+        run: |
+          for file in compose.yaml compose.https.yaml compose.dev.yaml; do
+            docker compose --file "$file" config --quiet
+          done
+      - name: Build the image
+        run: docker build --tag davlog:ci .
+      - name: Smoke test the image
+        run: scripts/container-smoke.sh davlog:ci

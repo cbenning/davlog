@@ -1,9 +1,17 @@
-# Proposes updates for dependencies, GitHub Actions and the pinned container images.
-# Actions are pinned by commit SHA with the version in a trailing comment; Dependabot updates
-# both.
+# Proposes updates for dependencies, the Rust toolchain, GitHub Actions and the pinned
+# container images. Actions are pinned by commit SHA with the version in a trailing comment;
+# Dependabot updates both. Compatible Cargo updates arrive as one pull request a week.
 version: 2
 updates:
   - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: rust-toolchain
     directory: /
     schedule:
       interval: weekly

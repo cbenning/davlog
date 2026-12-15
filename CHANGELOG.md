@@ -79,12 +79,15 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 - Release images move `:latest` only for the highest full release, are built only from commits on `main`, and carry SLSA provenance, an SBOM and a cosign keyless signature (#47, #55).
 - GitHub Actions are pinned by commit SHA, and workflow permissions are set per job (#55).
 - The Caddyfile logs client IPs for fail2ban, and the README creates secret files with mode 0400 (#55).
+- **CI builds with a fixed Rust version** (`rust-toolchain.toml`, also the version of the Docker build image), so a new Rust release cannot break the build through new lints. CI also builds the documentation with warnings as errors, checks licenses, duplicate versions and sources with `cargo deny`, looks for unused dependencies with `cargo machete`, and checks spelling with `typos`. Dependabot proposes the next Rust version, and groups compatible Cargo updates into one pull request a week.
+- **CI checks the container and the workflows.** Every pull request now builds the Docker image, runs it the way `compose.yaml` does (read-only, no capabilities, as an ordinary user) and checks that a file can be written, read and committed and that `docker stop` exits cleanly. It also runs the existing rclone smoke test, lints the Dockerfile with hadolint, validates the Compose files, and checks the workflow files with actionlint and zizmor and the shell scripts with ShellCheck. Checkouts no longer keep the GitHub token in the working copy.
 
 ### Internal
 
 - Request methods are classified in one place (#56).
 - The project name comes from the brand constants everywhere (#56).
 - The repack worker program can no longer be chosen through `DAVLOG_WORKER_EXE`, which was meant only for tests (#56).
+- The longest functions and files are split into steps and modules, with no change in behavior: the config (now a `config/` module with one builder per section), the committer's `commit_now`, the server's `route` (now a `server/` module), and the application's `start`.
 
 ## 1.0.2 - 2026-11-26
 

@@ -2,6 +2,7 @@
 name = "davlog"
 version = "1.0.2"
 edition = "2024"
+rust-version = "1.100"
 description = "WebDAV server backed by a git working tree"
 license = "MIT"
 
@@ -52,3 +53,8 @@ opt-level = 2
 tokio = { version = "1", features = ["full", "test-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tempfile = "3"
+
+# humantime-serde is used through `#[serde(with = "humantime_serde")]` attributes, which
+# cargo-machete cannot see.
+[package.metadata.cargo-machete]
+ignored = ["humantime-serde"]

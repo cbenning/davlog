@@ -1,0 +1,6 @@
+ignored:
+  # Debian packages are not version-pinned: the base image is pinned by digest, and
+  # Debian replaces a package version it no longer ships, which would break the build.
+  - DL3008
+  # The HEALTHCHECK needs a shell for `|| exit 1`.
+  - DL3025
