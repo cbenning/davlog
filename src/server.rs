@@ -707,96 +707,145 @@ async fn handle(ctx: Arc<Ctx>, peer: SocketAddr, req: Request<Incoming>) -> Resp
     res
 }
 
+/// The path of a request through the server: the probes, the login, the checks that need
+/// no WebDAV handling, then the handler itself.
 async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
-    if req.uri().path() == "/healthz" && matches!(*req.method(), Method::GET | Method::HEAD) {
-        let json = serde_json::to_string(&ctx.status.snapshot()).unwrap_or_else(|_| "{}".into());
-        let mut res = Response::new(Body::from(json));
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+    if let Some(res) = answer_probe(ctx, &req) {
         return res;
     }
-
-    if req.uri().path() == "/readyz" && matches!(*req.method(), Method::GET | Method::HEAD) {
-        return readiness(ctx);
+    if let Some(res) = refuse_unauthenticated(ctx, peer, &req).await {
+        return res;
     }
+    if let Some(res) = refuse_before_serving(ctx, &req).await {
+        return res;
+    }
+    serve(ctx, req).await
+}
 
+/// `/healthz` and `/readyz`, which need no login.
+fn answer_probe(ctx: &Ctx, req: &Request<Incoming>) -> Option<Response<Body>> {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return None;
+    }
+    match req.uri().path() {
+        "/healthz" => {
+            let json =
+                serde_json::to_string(&ctx.status.snapshot()).unwrap_or_else(|_| "{}".into());
+            let mut res = Response::new(Body::from(json));
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            Some(res)
+        }
+        "/readyz" => Some(readiness(ctx)),
+        _ => None,
+    }
+}
+
+/// A 401 unless the request carries the right login. A wrong one is logged and delayed.
+async fn refuse_unauthenticated(
+    ctx: &Ctx,
+    peer: SocketAddr,
+    req: &Request<Incoming>,
+) -> Option<Response<Body>> {
     let authorization = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if !ctx.auth.check(authorization).await {
-        if authorization.is_some() {
-            // Never log what was typed: a password may have landed in the username field.
-            warn!(%peer, "failed login");
-            if !ctx.failed_login_delay.is_zero() {
-                tokio::time::sleep(ctx.failed_login_delay).await;
-            }
+    if ctx.auth.check(authorization).await {
+        return None;
+    }
+    if authorization.is_some() {
+        // Never log what was typed: a password may have landed in the username field.
+        warn!(%peer, "failed login");
+        if !ctx.failed_login_delay.is_zero() {
+            tokio::time::sleep(ctx.failed_login_delay).await;
         }
-        let mut res = text_response(StatusCode::UNAUTHORIZED, "authentication required\n");
-        res.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_str(&format!("Basic realm=\"{}\"", brand::NAME))
-                .expect("realm is a valid header value"),
-        );
-        return res;
     }
+    let mut res = text_response(StatusCode::UNAUTHORIZED, "authentication required\n");
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_str(&format!("Basic realm=\"{}\"", brand::NAME))
+            .expect("realm is a valid header value"),
+    );
+    Some(res)
+}
 
+/// The checks that can refuse a request before dav-server sees it.
+async fn refuse_before_serving(ctx: &Ctx, req: &Request<Incoming>) -> Option<Response<Body>> {
     if !path_is_utf8(req.uri().path()) {
-        return text_response(StatusCode::BAD_REQUEST, "path is not valid UTF-8\n");
+        return Some(text_response(
+            StatusCode::BAD_REQUEST,
+            "path is not valid UTF-8\n",
+        ));
     }
-
-    if let Some(refused) = refuse_overlap(&req) {
-        return refused;
+    if let Some(refused) = refuse_overlap(req) {
+        return Some(refused);
     }
-
     let effect = Effect::of(req.method());
     if effect.changes() {
         let foreign = ctx.repo.foreign_state();
         ctx.status.set_foreign_state(foreign);
         if foreign != ForeignState::None {
-            return busy_response("the repository is being worked on; try again shortly\n");
+            return Some(busy_response(
+                "the repository is being worked on; try again shortly\n",
+            ));
         }
-        if let Some(refused) = refuse_hidden_entries(ctx, &req).await {
-            return refused;
+        if let Some(refused) = refuse_hidden_entries(ctx, req).await {
+            return Some(refused);
         }
     }
-
     if effect.adds_data()
         && let Err(problem) = ctx.disk.check()
     {
         warn!(%problem, "refusing a write: the disk is too full");
-        return text_response(
+        return Some(text_response(
             StatusCode::INSUFFICIENT_STORAGE,
             "the server is out of space for new data; deletes still work\n",
-        );
+        ));
     }
+    refuse_upload(ctx, req, effect)
+}
 
-    let upload = effect.is_upload();
-    let expected = upload.then(|| declared_length(&req)).flatten();
-    if upload && expected.is_none() && req.headers().contains_key(header::CONTENT_RANGE) {
+/// Uploads whose declared length is missing where it is needed, or over the limit.
+fn refuse_upload(ctx: &Ctx, req: &Request<Incoming>, effect: Effect) -> Option<Response<Body>> {
+    let expected = upload_length(req, effect);
+    if effect.is_upload() && expected.is_none() && req.headers().contains_key(header::CONTENT_RANGE)
+    {
         // dav-server takes such a body's length from the range alone and would only notice
         // a short body after the partial content had replaced the file.
-        return text_response(
+        return Some(text_response(
             StatusCode::LENGTH_REQUIRED,
             "an upload with Content-Range needs a Content-Length\n",
-        );
+        ));
     }
-
-    if let (Some(max), Some(declared)) = (ctx.max_file_size, expected)
-        && declared > max
-    {
-        return text_response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large\n");
+    match (ctx.max_file_size, expected) {
+        (Some(max), Some(declared)) if declared > max => Some(text_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file is too large\n",
+        )),
+        _ => None,
     }
+}
 
+/// The length an upload says it has, if the request is an upload and says.
+fn upload_length(req: &Request<Incoming>, effect: Effect) -> Option<u64> {
+    effect.is_upload().then(|| declared_length(req)).flatten()
+}
+
+/// Hand the request to dav-server, with its changes recorded in a scope of their own, then
+/// correct what dav-server gets wrong and wait for the commit.
+async fn serve(ctx: &Ctx, req: Request<Incoming>) -> Response<Body> {
+    let effect = Effect::of(req.method());
     let propfind = req.method().as_str() == "PROPFIND";
-    let create_only = upload
+    let create_only = effect.is_upload()
         && req
             .headers()
             .get(header::IF_NONE_MATCH)
             .is_some_and(|v| v.as_bytes().trim_ascii() == b"*");
     let wrong_length = Arc::new(AtomicBool::new(false));
+    let expected = upload_length(&req, effect);
     let (parts, body) = req.into_parts();
     let body = ExactLength {
         inner: IdleTimeout::new(body, ctx.body_idle_timeout),
@@ -834,26 +883,31 @@ async fn route(ctx: &Ctx, peer: SocketAddr, req: Request<Incoming>) -> Response<
         && ctx.wait_for_commit
         && let Err(e) = scope.flush().await
     {
-        // A person may have started a rebase or merge after this request passed the gate
-        // above. That is the same situation the gate answers with 503, not a failure.
-        let foreign = ctx.repo.foreign_state();
-        if foreign != ForeignState::None {
-            ctx.status.set_foreign_state(foreign);
-            warn!(
-                ?foreign,
-                "a change waits for the work in .git to finish before its commit"
-            );
-            return busy_response(
-                "the change was saved, but the repository is being worked on; it is committed once that is finished\n",
-            );
-        }
-        error!(error = %e, "commit failed after a successful request");
-        return text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the change was saved but could not be committed\n",
-        );
+        return commit_failed(ctx, &e);
     }
     res
+}
+
+/// The answer for a change that was saved but whose commit did not happen.
+fn commit_failed(ctx: &Ctx, error: &dyn std::fmt::Display) -> Response<Body> {
+    // A person may have started a rebase or merge after this request passed the gate. That
+    // is the same situation the gate answers with 503, not a failure.
+    let foreign = ctx.repo.foreign_state();
+    if foreign != ForeignState::None {
+        ctx.status.set_foreign_state(foreign);
+        warn!(
+            ?foreign,
+            "a change waits for the work in .git to finish before its commit"
+        );
+        return busy_response(
+            "the change was saved, but the repository is being worked on; it is committed once that is finished\n",
+        );
+    }
+    error!(%error, "commit failed after a successful request");
+    text_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the change was saved but could not be committed\n",
+    )
 }
 
 #[cfg(test)]
