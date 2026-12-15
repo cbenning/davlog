@@ -509,231 +509,229 @@ impl Config {
     pub fn parse(text: &str, env: Env) -> Result<Config, ConfigError> {
         let raw: Raw = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
         check_outside_repo(&raw)?;
+        Ok(Config {
+            server: build_server(raw.server),
+            limits: build_limits(raw.limits),
+            auth: build_auth(raw.auth, env)?,
+            commit: build_commit(raw.commit)?,
+            push: match raw.push {
+                Some(p) if p.enabled != Some(false) => Some(build_push(p, env)?),
+                _ => None,
+            },
+            git: build_git(raw.git)?,
+            maintenance: build_maintenance(raw.maintenance)?,
+            notify: build_notify(raw.notify, env)?,
+        })
+    }
+}
 
-        let max_file_size = match raw.limits.max_file_size.map(|b| b.as_u64()) {
+fn build_server(s: RawServer) -> ServerConfig {
+    ServerConfig {
+        listen: s.listen,
+        repo_path: s.repo_path,
+        worker_threads: s.worker_threads,
+    }
+}
+
+fn build_limits(l: RawLimits) -> LimitsConfig {
+    LimitsConfig {
+        max_file_size: match l.max_file_size.map(|b| b.as_u64()) {
             None => Some(DEFAULT_MAX_FILE_SIZE),
             Some(0) => None,
             Some(n) => Some(n),
-        };
-        let limits = LimitsConfig {
-            max_file_size,
-            min_free_space: raw
-                .limits
-                .min_free_space
-                .map_or(DEFAULT_MIN_FREE_SPACE, |b| b.as_u64()),
-            max_repo_size: raw
-                .limits
-                .max_repo_size
-                .map(|b| b.as_u64())
-                .filter(|n| *n > 0),
-            max_connections: raw
-                .limits
-                .max_connections
-                .unwrap_or(DEFAULT_MAX_CONNECTIONS),
-            header_read_timeout: raw
-                .limits
-                .header_read_timeout
-                .unwrap_or(Duration::from_secs(30)),
-            body_idle_timeout: raw
-                .limits
-                .body_idle_timeout
-                .unwrap_or(Duration::from_secs(60)),
-        };
+        },
+        min_free_space: l
+            .min_free_space
+            .map_or(DEFAULT_MIN_FREE_SPACE, |b| b.as_u64()),
+        max_repo_size: l.max_repo_size.map(|b| b.as_u64()).filter(|n| *n > 0),
+        max_connections: l.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+        header_read_timeout: l.header_read_timeout.unwrap_or(Duration::from_secs(30)),
+        body_idle_timeout: l.body_idle_timeout.unwrap_or(Duration::from_secs(60)),
+    }
+}
 
-        let password = if let Some(secret) = env_secret(env, "PASSWORD") {
-            // The variable wins, which is easy to forget once a hash is in the config.
-            if raw.auth.password_hash.is_some() {
-                tracing::warn!(
-                    "{}_PASSWORD is set, so auth.password_hash is ignored",
-                    brand::ENV_PREFIX
-                );
-            } else if raw.auth.password_file.is_some() {
-                tracing::info!(
-                    "{}_PASSWORD is set, so auth.password_file is ignored",
-                    brand::ENV_PREFIX
-                );
+fn build_auth(a: RawAuth, env: Env) -> Result<AuthConfig, ConfigError> {
+    let password = if let Some(secret) = env_secret(env, "PASSWORD") {
+        // The variable wins, which is easy to forget once a hash is in the config.
+        if a.password_hash.is_some() {
+            tracing::warn!(
+                "{}_PASSWORD is set, so auth.password_hash is ignored",
+                brand::ENV_PREFIX
+            );
+        } else if a.password_file.is_some() {
+            tracing::info!(
+                "{}_PASSWORD is set, so auth.password_file is ignored",
+                brand::ENV_PREFIX
+            );
+        }
+        PasswordCheck::Plain(secret)
+    } else {
+        match (&a.password_file, a.password_hash) {
+            (Some(_), Some(_)) => {
+                return invalid("auth.password_file and auth.password_hash are both set");
             }
-            PasswordCheck::Plain(secret)
-        } else {
-            match (&raw.auth.password_file, &raw.auth.password_hash) {
-                (Some(_), Some(_)) => {
-                    return invalid("auth.password_file and auth.password_hash are both set");
-                }
-                (Some(path), None) => PasswordCheck::Plain(file_secret(path)?),
-                (None, Some(hash)) => PasswordCheck::Argon2(hash.clone()),
+            (Some(path), None) => PasswordCheck::Plain(file_secret(path)?),
+            (None, Some(hash)) => PasswordCheck::Argon2(hash),
+            (None, None) => {
+                return invalid(format!(
+                    "no auth password: set auth.password_file, auth.password_hash or {}_PASSWORD",
+                    brand::ENV_PREFIX
+                ));
+            }
+        }
+    };
+    if a.username.trim().is_empty() {
+        return invalid("auth.username must not be empty");
+    }
+    match &password {
+        PasswordCheck::Plain(secret) if secret.expose().is_empty() => {
+            return invalid("the auth password must not be empty");
+        }
+        PasswordCheck::Argon2(hash) if hash.trim().is_empty() => {
+            return invalid("auth.password_hash must not be empty");
+        }
+        _ => {}
+    }
+    Ok(AuthConfig {
+        username: a.username,
+        password,
+        failed_login_delay: a.failed_login_delay.unwrap_or(Duration::ZERO),
+    })
+}
+
+fn build_commit(c: RawCommit) -> Result<CommitConfig, ConfigError> {
+    let d = CommitConfig::default();
+    let commit = CommitConfig {
+        mode: c.mode.unwrap_or(d.mode),
+        debounce: c.debounce.unwrap_or(d.debounce),
+        max_wait: c.max_wait.unwrap_or(d.max_wait),
+        interval: c.interval.unwrap_or(d.interval),
+        author_name: c.author_name.unwrap_or(d.author_name),
+        author_email: c.author_email.unwrap_or(d.author_email),
+        message_template: c.message_template.unwrap_or(d.message_template),
+        wait_for_commit: c.wait_for_commit.unwrap_or(d.wait_for_commit),
+    };
+    if commit.interval.is_zero() {
+        return invalid("commit.interval must be greater than zero");
+    }
+    if commit.author_name.trim().is_empty() {
+        return invalid("commit.author_name must not be empty");
+    }
+    if commit.author_email.trim().is_empty() {
+        return invalid("commit.author_email must not be empty");
+    }
+    // libgit2 refuses some names (angle brackets, for one); find out now rather than at
+    // the first commit.
+    if let Err(e) = git2::Signature::now(&commit.author_name, &commit.author_email) {
+        return invalid(format!(
+            "commit.author_name and commit.author_email are not a valid git author: {}",
+            e.message()
+        ));
+    }
+    Ok(commit)
+}
+
+fn build_git(g: RawGit) -> Result<GitConfig, ConfigError> {
+    for key in g.config.keys() {
+        validate_git_key(key)?;
+    }
+    Ok(GitConfig { config: g.config })
+}
+
+fn build_maintenance(m: RawMaintenance) -> Result<MaintenanceConfig, ConfigError> {
+    if m.interval.is_some_and(|d| d.is_zero()) {
+        return invalid("maintenance.interval must be greater than zero");
+    }
+    Ok(MaintenanceConfig {
+        enabled: m.enabled.unwrap_or(true),
+        interval: m.interval.unwrap_or(Duration::from_secs(6 * 3600)),
+        loose_object_limit: m.loose_object_limit.unwrap_or(2000),
+        pack_limit: m.pack_limit.unwrap_or(20),
+    })
+}
+
+fn build_notify(n: RawNotify, env: Env) -> Result<NotifyConfig, ConfigError> {
+    // Zero would turn the rate limit off and send an alert on every check.
+    if n.rate_limit.is_some_and(|d| d.is_zero()) {
+        return invalid("notify.rate_limit must be greater than zero");
+    }
+    // The variable holds one password, so it may only go to one entry.
+    let env_smtp = env_secret(env, "SMTP_PASSWORD");
+    let with_username = n.email.iter().filter(|e| e.username.is_some()).count();
+    if env_smtp.is_some() && with_username > 1 {
+        return invalid(format!(
+            "{}_SMTP_PASSWORD is set, but {with_username} [[notify.email]] entries have a username, so it is unclear which one it is for; give each its own password_file",
+            brand::ENV_PREFIX
+        ));
+    }
+    let email = n
+        .email
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| build_email(i, e, env_smtp.as_ref()))
+        .collect::<Result<_, _>>()?;
+    Ok(NotifyConfig {
+        rate_limit: n.rate_limit.unwrap_or(Duration::from_secs(24 * 3600)),
+        email,
+    })
+}
+
+/// One `[[notify.email]]` entry; `i` is its position, for error messages.
+fn build_email(
+    i: usize,
+    e: RawEmail,
+    env_smtp: Option<&Secret>,
+) -> Result<EmailConfig, ConfigError> {
+    let credentials = match (e.username, &e.password_file) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return invalid(format!(
+                "notify.email[{i}]: password_file is set but username is not"
+            ));
+        }
+        (Some(username), file) => {
+            let password = match (env_smtp, file) {
+                (Some(s), _) => s.clone(),
+                (None, Some(path)) => file_secret(path)?,
                 (None, None) => {
                     return invalid(format!(
-                        "no auth password: set auth.password_file, auth.password_hash or {}_PASSWORD",
+                        "notify.email[{i}]: smtp password missing for username {username:?}: set password_file or {}_SMTP_PASSWORD, or remove username for a relay that needs no login",
                         brand::ENV_PREFIX
                     ));
                 }
-            }
-        };
-
-        if raw.auth.username.trim().is_empty() {
-            return invalid("auth.username must not be empty");
-        }
-        match &password {
-            PasswordCheck::Plain(secret) if secret.expose().is_empty() => {
-                return invalid("the auth password must not be empty");
-            }
-            PasswordCheck::Argon2(hash) if hash.trim().is_empty() => {
-                return invalid("auth.password_hash must not be empty");
-            }
-            _ => {}
-        }
-
-        let c = raw.commit;
-        let d = CommitConfig::default();
-        let commit = CommitConfig {
-            mode: c.mode.unwrap_or(d.mode),
-            debounce: c.debounce.unwrap_or(d.debounce),
-            max_wait: c.max_wait.unwrap_or(d.max_wait),
-            interval: c.interval.unwrap_or(d.interval),
-            author_name: c.author_name.unwrap_or(d.author_name),
-            author_email: c.author_email.unwrap_or(d.author_email),
-            message_template: c.message_template.unwrap_or(d.message_template),
-            wait_for_commit: c.wait_for_commit.unwrap_or(d.wait_for_commit),
-        };
-
-        if commit.interval.is_zero() {
-            return invalid("commit.interval must be greater than zero");
-        }
-        if commit.author_name.trim().is_empty() {
-            return invalid("commit.author_name must not be empty");
-        }
-        if commit.author_email.trim().is_empty() {
-            return invalid("commit.author_email must not be empty");
-        }
-        // libgit2 refuses some names (angle brackets, for one); find out now rather than
-        // at the first commit.
-        if let Err(e) = git2::Signature::now(&commit.author_name, &commit.author_email) {
-            return invalid(format!(
-                "commit.author_name and commit.author_email are not a valid git author: {}",
-                e.message()
-            ));
-        }
-
-        let push = match raw.push {
-            Some(p) if p.enabled != Some(false) => Some(build_push(p, env)?),
-            _ => None,
-        };
-
-        for key in raw.git.config.keys() {
-            validate_git_key(key)?;
-        }
-
-        // The variable holds one password, so it may only go to one entry.
-        let env_smtp = env_secret(env, "SMTP_PASSWORD");
-        let with_username = raw
-            .notify
-            .email
-            .iter()
-            .filter(|e| e.username.is_some())
-            .count();
-        if env_smtp.is_some() && with_username > 1 {
-            return invalid(format!(
-                "{}_SMTP_PASSWORD is set, but {with_username} [[notify.email]] entries have a username, so it is unclear which one it is for; give each its own password_file",
-                brand::ENV_PREFIX
-            ));
-        }
-        let mut email = Vec::new();
-        for (i, e) in raw.notify.email.into_iter().enumerate() {
-            let credentials = match (e.username, &e.password_file) {
-                (None, None) => None,
-                (None, Some(_)) => {
-                    return invalid(format!(
-                        "notify.email[{i}]: password_file is set but username is not"
-                    ));
-                }
-                (Some(username), file) => {
-                    let password = match (&env_smtp, file) {
-                        (Some(s), _) => s.clone(),
-                        (None, Some(path)) => file_secret(path)?,
-                        (None, None) => {
-                            return invalid(format!(
-                                "notify.email[{i}]: smtp password missing for username {username:?}: set password_file or {}_SMTP_PASSWORD, or remove username for a relay that needs no login",
-                                brand::ENV_PREFIX
-                            ));
-                        }
-                    };
-                    if username.trim().is_empty() || password.expose().is_empty() {
-                        return invalid(format!(
-                            "notify.email[{i}]: the smtp username and password must not be empty"
-                        ));
-                    }
-                    Some(SmtpCredentials { username, password })
-                }
             };
-            if e.to.is_empty() {
-                return invalid(format!("notify.email[{i}]: `to` must not be empty"));
-            }
-            let tls = e.tls.unwrap_or(EmailTls::Starttls);
-            // lettre sends AUTH whenever it has credentials, encrypted or not.
-            if tls == EmailTls::None && credentials.is_some() && !is_loopback_host(&e.smtp_host) {
+            if username.trim().is_empty() || password.expose().is_empty() {
                 return invalid(format!(
-                    "notify.email[{i}]: tls = \"none\" would send the smtp password unencrypted to {}; use starttls or implicit, or drop the login (allowed without tls only for a relay on localhost)",
-                    e.smtp_host
+                    "notify.email[{i}]: the smtp username and password must not be empty"
                 ));
             }
-            let smtp_port = e.smtp_port.unwrap_or(match tls {
-                EmailTls::Starttls => 587,
-                EmailTls::Implicit => 465,
-                EmailTls::None => 25,
-            });
-            email.push(EmailConfig {
-                smtp_host: e.smtp_host,
-                smtp_port,
-                tls,
-                credentials,
-                from: e.from,
-                to: e.to,
-            });
+            Some(SmtpCredentials { username, password })
         }
-
-        if raw.maintenance.interval.is_some_and(|d| d.is_zero()) {
-            return invalid("maintenance.interval must be greater than zero");
-        }
-        // Zero would turn the rate limit off and send an alert on every check.
-        if raw.notify.rate_limit.is_some_and(|d| d.is_zero()) {
-            return invalid("notify.rate_limit must be greater than zero");
-        }
-
-        Ok(Config {
-            server: ServerConfig {
-                listen: raw.server.listen,
-                repo_path: raw.server.repo_path,
-                worker_threads: raw.server.worker_threads,
-            },
-            limits,
-            auth: AuthConfig {
-                username: raw.auth.username,
-                password,
-                failed_login_delay: raw.auth.failed_login_delay.unwrap_or(Duration::ZERO),
-            },
-            commit,
-            push,
-            git: GitConfig {
-                config: raw.git.config,
-            },
-            maintenance: MaintenanceConfig {
-                enabled: raw.maintenance.enabled.unwrap_or(true),
-                interval: raw
-                    .maintenance
-                    .interval
-                    .unwrap_or(Duration::from_secs(6 * 3600)),
-                loose_object_limit: raw.maintenance.loose_object_limit.unwrap_or(2000),
-                pack_limit: raw.maintenance.pack_limit.unwrap_or(20),
-            },
-            notify: NotifyConfig {
-                rate_limit: raw
-                    .notify
-                    .rate_limit
-                    .unwrap_or(Duration::from_secs(24 * 3600)),
-                email,
-            },
-        })
+    };
+    if e.to.is_empty() {
+        return invalid(format!("notify.email[{i}]: `to` must not be empty"));
     }
+    let tls = e.tls.unwrap_or(EmailTls::Starttls);
+    // lettre sends AUTH whenever it has credentials, encrypted or not.
+    if tls == EmailTls::None && credentials.is_some() && !is_loopback_host(&e.smtp_host) {
+        return invalid(format!(
+            "notify.email[{i}]: tls = \"none\" would send the smtp password unencrypted to {}; use starttls or implicit, or drop the login (allowed without tls only for a relay on localhost)",
+            e.smtp_host
+        ));
+    }
+    let smtp_port = e.smtp_port.unwrap_or(match tls {
+        EmailTls::Starttls => 587,
+        EmailTls::Implicit => 465,
+        EmailTls::None => 25,
+    });
+    Ok(EmailConfig {
+        smtp_host: e.smtp_host,
+        smtp_port,
+        tls,
+        credentials,
+        from: e.from,
+        to: e.to,
+    })
 }
 
 fn build_push(p: RawPush, env: Env) -> Result<PushConfig, ConfigError> {
