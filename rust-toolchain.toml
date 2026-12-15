@@ -1,0 +1,7 @@
+# The compiler CI builds with. A fixed version means a new Rust release cannot break the
+# build through new lints. Dependabot proposes the next one; the Dockerfile's `rust` image
+# tag moves with it.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

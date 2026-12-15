@@ -1,0 +1,7 @@
+# Some tests spell a word wrong on purpose (a mistyped flag, a body cut short, an unknown
+# key), or use "café" percent-encoded.
+[default.extend-words]
+bootsrap = "bootsrap"
+caf = "caf"
+modee = "modee"
+ond = "ond"

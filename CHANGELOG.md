@@ -79,6 +79,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 - Release images move `:latest` only for the highest full release, are built only from commits on `main`, and carry SLSA provenance, an SBOM and a cosign keyless signature (#47, #55).
 - GitHub Actions are pinned by commit SHA, and workflow permissions are set per job (#55).
 - The Caddyfile logs client IPs for fail2ban, and the README creates secret files with mode 0400 (#55).
+- **CI builds with a fixed Rust version** (`rust-toolchain.toml`, also the version of the Docker build image), so a new Rust release cannot break the build through new lints. CI also builds the documentation with warnings as errors, checks licenses, duplicate versions and sources with `cargo deny`, looks for unused dependencies with `cargo machete`, and checks spelling with `typos`. Dependabot proposes the next Rust version, and groups compatible Cargo updates into one pull request a week.
 
 ### Internal
 
