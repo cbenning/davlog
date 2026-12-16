@@ -2,9 +2,9 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/); while the major version is 0, anything may change.
 
-## Unreleased
+## 1.1.0 - 2026-12-15
 
-Fixes from a full code review of 1.0.2 (issues #30 to #57).
+Fixes from a full code review of 1.0.2 (issues #30 to #57), and a round of CI and code cleanup. Read the upgrade note under "Security" if you send alert email through a relay on another host without TLS.
 
 ### Data safety
 
@@ -78,6 +78,7 @@ Fixes from a full code review of 1.0.2 (issues #30 to #57).
 
 - Release images move `:latest` only for the highest full release, are built only from commits on `main`, and carry SLSA provenance, an SBOM and a cosign keyless signature (#47, #55).
 - GitHub Actions are pinned by commit SHA, and workflow permissions are set per job (#55).
+- Every dependency is at its latest version again (#92). `chrono` and `humantime` are still reported as unmaintained; see #26.
 - The Caddyfile logs client IPs for fail2ban, and the README creates secret files with mode 0400 (#55).
 - **CI builds with a fixed Rust version** (`rust-toolchain.toml`, also the version of the Docker build image), so a new Rust release cannot break the build through new lints. CI also builds the documentation with warnings as errors, checks licenses, duplicate versions and sources with `cargo deny`, looks for unused dependencies with `cargo machete`, and checks spelling with `typos`. Dependabot proposes the next Rust version, and groups compatible Cargo updates into one pull request a week.
 - **CI checks the container and the workflows.** Every pull request now builds the Docker image, runs it the way `compose.yaml` does (read-only, no capabilities, as an ordinary user) and checks that a file can be written, read and committed and that `docker stop` exits cleanly. It also runs the existing rclone smoke test, lints the Dockerfile with hadolint, validates the Compose files, and checks the workflow files with actionlint and zizmor and the shell scripts with ShellCheck. Checkouts no longer keep the GitHub token in the working copy.
