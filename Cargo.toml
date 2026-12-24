@@ -22,7 +22,7 @@ bytes = "1"
 bytesize = { version = "2", features = ["serde"] }
 dav-server = { version = "0.12", default-features = false, features = ["proppatch"] }
 futures-util = "0.3"
-git2 = { version = "0.21", default-features = false, features = ["https", "ssh"] }
+git2 = { version = "0.22", default-features = false, features = ["https", "ssh"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
