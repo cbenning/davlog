@@ -2,6 +2,6 @@
 # build through new lints. Dependabot proposes the next one; the Dockerfile's `rust` image
 # tag moves with it.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
